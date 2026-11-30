@@ -8,6 +8,7 @@ import { TaskModal } from './components/modals/TaskModal'
 import { MOCK_TODAY_HABITS, PAGE_META } from './data/mockData'
 import { useAgendaData } from './hooks/useAgendaData'
 import { useAppUpdate } from './hooks/useAppUpdate'
+import { useAuth } from './hooks/useAuth'
 import { useNetworkStatus } from './hooks/useNetworkStatus'
 import { useTheme } from './hooks/useTheme'
 import { CalendarPage } from './pages/CalendarPage'
@@ -17,7 +18,9 @@ import { SettingsPage } from './pages/SettingsPage'
 import { TasksPage } from './pages/TasksPage'
 import { TodayPage } from './pages/TodayPage'
 import type { AgendaBackupFile } from './services/backup'
+import { syncReminderQueueWithBackend } from './services/notifications'
 import { agendaStorage } from './services/storage'
+import { getCurrentAccessToken } from './services/supabase'
 import type {
   CalendarEventInput,
   CalendarEventItem,
@@ -49,6 +52,7 @@ export function App() {
   const { theme, toggleTheme, setThemeMode } = useTheme()
   const isOnline = useNetworkStatus()
   const { hasUpdate, applyUpdate, dismissUpdate } = useAppUpdate()
+  const auth = useAuth()
   const [now, setNow] = useState(() => getBogotaNow())
   const [activePage, setActivePage] = useState<PageId>('today')
   const [searchQuery, setSearchQuery] = useState('')
@@ -79,6 +83,7 @@ export function App() {
     deleteInboxItem,
     convertInboxToTask,
     reloadFromStorage,
+    reloadReminderQueue,
   } = useAgendaData()
 
   const calendarColorMap = useMemo(() => {
@@ -118,6 +123,29 @@ export function App() {
 
     return () => window.clearInterval(timer)
   }, [])
+
+  // Sincronizar automáticamente la cola de recordatorios cuando hay sesión y conexión en producción
+  const pendingReminderCount = useMemo(
+    () => reminderQueue.filter((item) => !item.synced).length,
+    [reminderQueue],
+  )
+
+  useEffect(() => {
+    if (!isOnline || !auth.session || pendingReminderCount === 0) return
+
+    let cancelled = false
+    void getCurrentAccessToken().then(async (accessToken) => {
+      if (cancelled || !accessToken) return
+      const { syncedCount } = await syncReminderQueueWithBackend(accessToken)
+      if (!cancelled && syncedCount > 0) {
+        reloadReminderQueue()
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [isOnline, auth.session, pendingReminderCount, reloadReminderQueue])
 
   // Navegación profunda al abrir la app desde una notificación push (URL o mensaje del SW)
   useEffect(() => {
@@ -355,10 +383,23 @@ export function App() {
 
         {activePage === 'settings' && (
           <SettingsPage
+            auth={{
+              isConfigured: auth.isConfigured,
+              isInitializing: auth.isInitializing,
+              userEmail: auth.userEmail,
+              status: auth.status,
+              pendingEmail: auth.pendingEmail,
+              errorMessage: auth.errorMessage,
+              onSendEmailAccess: auth.sendEmailAccess,
+              onVerifyOtpCode: auth.verifyOtpCode,
+              onResetEmailFlow: auth.resetEmailFlow,
+              onSignOut: auth.signOut,
+            }}
             notificationPrefs={notificationPrefs}
             reminderQueue={reminderQueue}
             onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
             onBackupRestored={handleBackupRestored}
+            onReminderQueueUpdated={reloadReminderQueue}
           />
         )}
 

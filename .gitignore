@@ -18,6 +18,7 @@ Thumbs.db
 node_modules/
 dist/
 dist-ssr/
+supabase/.temp/
 
 # Logs y editores
 logs/

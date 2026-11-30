@@ -1564,7 +1564,7 @@ h3 {
   color: var(--muted-strong);
 }
 
-.settings-callout strong {
+.settings-callout > strong {
   display: block;
   color: var(--ink);
   margin-bottom: 6px;
@@ -1656,6 +1656,30 @@ h3 {
 .backup-status {
   margin-top: 12px !important;
   margin-bottom: 0 !important;
+}
+
+.auth-active-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.auth-inline-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.auth-email-field {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.auth-submit-btn {
+  height: 41px;
 }
 
 .cal-date-text {
@@ -2127,6 +2151,15 @@ h3 {
 
   .capture-bar {
     flex-direction: column;
+  }
+
+  .auth-inline-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .auth-submit-btn {
+    width: 100%;
   }
 
   .list-row {

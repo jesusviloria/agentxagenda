@@ -1,9 +1,10 @@
 import { useRef, useState } from 'react'
-import type { ChangeEvent } from 'react'
+import type { ChangeEvent, FormEvent } from 'react'
 import { Card } from '../components/ui/Card'
 import { PageHeader } from '../components/ui/PageHeader'
 import { REMINDER_LEAD_OPTIONS } from '../data/calendars'
 import { PAGE_META } from '../data/mockData'
+import type { EmailAuthStatus } from '../hooks/useAuth'
 import {
   applyBackupToStorage,
   buildBackupFile,
@@ -16,14 +17,31 @@ import {
   deactivateWebPushSubscription,
   getPushEnvironmentStatus,
   sendTestPushNotification,
+  syncReminderQueueWithBackend,
 } from '../services/notifications'
+import { getCurrentAccessToken } from '../services/supabase'
 import type { NotificationPreferences, QueuedReminderOperation } from '../types/agenda'
 
+interface SettingsAuthProps {
+  isConfigured: boolean
+  isInitializing: boolean
+  userEmail: string | null
+  status: EmailAuthStatus
+  pendingEmail: string
+  errorMessage: string | null
+  onSendEmailAccess: (email: string) => Promise<boolean>
+  onVerifyOtpCode: (code: string) => Promise<boolean>
+  onResetEmailFlow: () => void
+  onSignOut: () => Promise<void>
+}
+
 interface SettingsPageProps {
+  auth: SettingsAuthProps
   notificationPrefs: NotificationPreferences
   reminderQueue: QueuedReminderOperation[]
   onUpdateNotificationPrefs: (next: NotificationPreferences) => void
   onBackupRestored: (backup: AgendaBackupFile) => void
+  onReminderQueueUpdated: () => void
 }
 
 const LEAD_CHOICES = REMINDER_LEAD_OPTIONS.filter((opt) => opt.value !== null)
@@ -35,13 +53,18 @@ interface PendingImport {
 }
 
 export function SettingsPage({
+  auth,
   notificationPrefs,
   reminderQueue,
   onUpdateNotificationPrefs,
   onBackupRestored,
+  onReminderQueueUpdated,
 }: SettingsPageProps) {
   const meta = PAGE_META.settings
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const [emailInput, setEmailInput] = useState('')
+  const [otpInput, setOtpInput] = useState('')
 
   const [envStatus, setEnvStatus] = useState(() => getPushEnvironmentStatus())
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
@@ -59,6 +82,17 @@ export function SettingsPage({
     setEnvStatus(getPushEnvironmentStatus())
   }
 
+  const getAuthBadge = (): string => {
+    if (!auth.isConfigured) return 'No configurado'
+    if (auth.isInitializing) return 'Verificando…'
+    if (auth.userEmail) return 'Sesión activa'
+    if (auth.status === 'sending') return 'Enviando…'
+    if (auth.status === 'awaiting_verification' || auth.status === 'verifying') {
+      return 'Esperando código'
+    }
+    return 'Sin sesión'
+  }
+
   const getStatusLabel = (): { text: string; tone: 'active' | 'denied' | 'idle' } => {
     if (envStatus.permission === 'denied') {
       return { text: 'Permiso denegado', tone: 'denied' }
@@ -71,14 +105,34 @@ export function SettingsPage({
 
   const pushState = getStatusLabel()
 
+  const handleEmailSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const ok = await auth.onSendEmailAccess(emailInput)
+    if (ok) {
+      setOtpInput('')
+    }
+  }
+
+  const handleOtpSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const ok = await auth.onVerifyOtpCode(otpInput)
+    if (ok) {
+      setOtpInput('')
+      setEmailInput('')
+    }
+  }
+
   const handleActivate = async () => {
     setIsBusy(true)
     setStatusMessage(null)
     try {
-      const result = await activateWebPushSubscription()
+      const accessToken = await getCurrentAccessToken()
+      const result = await activateWebPushSubscription(accessToken)
       setStatusMessage(result.message)
       if (result.ok) {
         onUpdateNotificationPrefs({ ...notificationPrefs, enabled: true })
+        await syncReminderQueueWithBackend(accessToken)
+        onReminderQueueUpdated()
       }
       refreshEnvStatus()
     } finally {
@@ -90,7 +144,8 @@ export function SettingsPage({
     setIsBusy(true)
     setStatusMessage(null)
     try {
-      const result = await deactivateWebPushSubscription()
+      const accessToken = await getCurrentAccessToken()
+      const result = await deactivateWebPushSubscription(accessToken)
       setStatusMessage(result.message)
       if (result.ok) {
         onUpdateNotificationPrefs({ ...notificationPrefs, enabled: false })
@@ -105,7 +160,8 @@ export function SettingsPage({
     setIsBusy(true)
     setStatusMessage(null)
     try {
-      const result = await sendTestPushNotification()
+      const accessToken = await getCurrentAccessToken()
+      const result = await sendTestPushNotification(accessToken)
       setStatusMessage(result.message)
     } finally {
       setIsBusy(false)
@@ -187,69 +243,113 @@ export function SettingsPage({
       <PageHeader title={meta.title} subtitle={meta.subtitle} />
 
       <div className="stack">
-        <Card title="Copia de seguridad local" badge="JSON" narrow>
-          <p className="settings-desc">
-            Respalda o transfiere tus datos antes de cambiar a la URL definitiva de producción.
-            Incluye tareas, eventos, calendarios, colores, Inbox, tema, preferencias y cola local
-            de recordatorios (sin tokens ni claves privadas).
-          </p>
-
-          <div className="settings-actions">
-            <button type="button" className="primary" onClick={handleExportBackup}>
-              Exportar copia de seguridad
-            </button>
-            <button type="button" className="secondary" onClick={handleTriggerImport}>
-              Importar copia de seguridad
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/json,.json"
-              className="sr-only-input"
-              aria-label="Seleccionar archivo JSON de copia de seguridad"
-              onChange={(event) => void handleImportFileChange(event)}
-            />
-          </div>
-
-          {pendingImport && (
-            <div className="backup-confirm" role="alertdialog" aria-label="Confirmar importación">
-              <strong>Confirmar restauración de copia de seguridad</strong>
-              <p>
-                Archivo validado: <code>{pendingImport.fileName}</code>
+        <Card title="Cuenta de notificaciones" badge={getAuthBadge()} narrow>
+          {!auth.isConfigured ? (
+            <p className="settings-desc">
+              Supabase no está configurado en este entorno. La agenda sigue funcionando localmente
+              sin conexión.
+            </p>
+          ) : auth.userEmail ? (
+            <div className="auth-active-row">
+              <div>
+                <div className="task-title">{auth.userEmail}</div>
+                <div className="task-meta">
+                  Sesión autenticada con Supabase para notificaciones push y recordatorios.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void auth.onSignOut()}
+              >
+                Cerrar sesión
+              </button>
+            </div>
+          ) : auth.status === 'awaiting_verification' || auth.status === 'verifying' ? (
+            <form onSubmit={(event) => void handleOtpSubmit(event)}>
+              <p className="settings-desc">
+                Enviamos un acceso a <strong>{auth.pendingEmail}</strong>. Puedes abrir el enlace
+                mágico o escribir aquí el código de 6 dígitos (recomendado en la app instalada del
+                iPhone).
               </p>
-              <ul>
-                <li>Tareas: {pendingImport.summary.tasksCount}</li>
-                <li>Eventos: {pendingImport.summary.eventsCount}</li>
-                <li>Calendarios: {pendingImport.summary.calendarsCount}</li>
-                <li>Inbox: {pendingImport.summary.inboxCount}</li>
-                <li>Recordatorios en cola: {pendingImport.summary.remindersCount}</li>
-                <li>Tema: {pendingImport.summary.theme === 'dark' ? 'Oscuro' : 'Claro'}</li>
-              </ul>
-              <p className="backup-warning">
-                Esta acción sobrescribirá los datos locales actuales de este dispositivo.
-              </p>
+
+              <div className="field">
+                <label htmlFor="auth-otp-input">Código de verificación (OTP)</label>
+                <input
+                  id="auth-otp-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={otpInput}
+                  onChange={(event) => setOtpInput(event.target.value)}
+                  placeholder="123456"
+                  maxLength={10}
+                  required
+                />
+              </div>
+
+              {auth.errorMessage && <p className="form-error">{auth.errorMessage}</p>}
+
               <div className="settings-actions">
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={auth.status === 'verifying'}
+                >
+                  {auth.status === 'verifying' ? 'Verificando…' : 'Verificar código'}
+                </button>
                 <button
                   type="button"
                   className="secondary"
-                  onClick={() => setPendingImport(null)}
+                  disabled={auth.status === 'verifying'}
+                  onClick={() => void auth.onSendEmailAccess(auth.pendingEmail)}
                 >
-                  Cancelar
+                  Reenviar correo
                 </button>
-                <button type="button" className="danger-btn" onClick={handleConfirmImport}>
-                  Confirmar importación
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={auth.status === 'verifying'}
+                  onClick={() => {
+                    setOtpInput('')
+                    auth.onResetEmailFlow()
+                  }}
+                >
+                  Cambiar correo
                 </button>
               </div>
-            </div>
-          )}
+            </form>
+          ) : (
+            <form onSubmit={(event) => void handleEmailSubmit(event)}>
+              <p className="settings-desc">
+                Inicia sesión con tu correo para habilitar notificaciones push reales y sincronizar
+                recordatorios de forma segura. No necesitas contraseña.
+              </p>
 
-          {backupMessage && (
-            <p
-              className={backupMessage.tone === 'error' ? 'form-error backup-status' : 'settings-feedback'}
-              role="status"
-            >
-              {backupMessage.text}
-            </p>
+              <div className="auth-inline-form">
+                <div className="field auth-email-field">
+                  <label htmlFor="auth-email-input">Correo electrónico</label>
+                  <input
+                    id="auth-email-input"
+                    type="email"
+                    autoComplete="email"
+                    value={emailInput}
+                    onChange={(event) => setEmailInput(event.target.value)}
+                    placeholder="tu-correo@ejemplo.com"
+                    required
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="primary auth-submit-btn"
+                  disabled={auth.status === 'sending' || auth.isInitializing}
+                >
+                  {auth.status === 'sending' ? 'Enviando…' : 'Enviar acceso'}
+                </button>
+              </div>
+
+              {auth.errorMessage && <p className="form-error">{auth.errorMessage}</p>}
+            </form>
           )}
         </Card>
 
@@ -259,21 +359,25 @@ export function SettingsPage({
             esté cerrada en tu iPhone (zona horaria <strong>America/Bogota</strong>).
           </p>
 
-          {(envStatus.isTemporaryTunnel || !envStatus.isBackendConfigured) && (
+          {(envStatus.isTemporaryTunnel || !envStatus.isBackendConfigured || !auth.userEmail) && (
             <div className="settings-callout">
-              <strong>Pendiente para activar push definitivo</strong>
+              <strong>Requisitos para activar push definitivo</strong>
               <ul>
+                {!auth.userEmail && (
+                  <li>
+                    Inicia sesión con tu correo en la tarjeta <strong>Cuenta de notificaciones</strong>.
+                  </li>
+                )}
                 {envStatus.isTemporaryTunnel && (
                   <li>
-                    Estás en un origen temporal (<code>{envStatus.currentOrigin}</code>). Conviene
-                    estabilizar la URL HTTPS de producción antes de registrar la suscripción
-                    permanente.
+                    Estás en un origen temporal (<code>{envStatus.currentOrigin}</code>). Abre la
+                    app desde la URL estable de producción para registrar la suscripción
+                    definitiva.
                   </li>
                 )}
                 {!envStatus.isBackendConfigured && (
                   <li>
-                    Falta configurar las variables de entorno de producción del proyecto aislado de
-                    Supabase y la clave pública VAPID.
+                    Falta configurar las variables públicas de Supabase y VAPID en producción.
                   </li>
                 )}
               </ul>
@@ -365,9 +469,77 @@ export function SettingsPage({
             Cola local de recordatorios pendientes por sincronizar:{' '}
             <strong>{pendingQueueCount}</strong>
             {pendingQueueCount > 0
-              ? ' (se enviarán automáticamente al conectar el backend con internet).'
+              ? ' (se enviarán automáticamente cuando tengas sesión activa y conexión en producción).'
               : '.'}
           </p>
+        </Card>
+
+        <Card title="Copia de seguridad local" badge="JSON" narrow>
+          <p className="settings-desc">
+            Respalda o transfiere tus datos antes de cambiar a la URL definitiva de producción.
+            Incluye tareas, eventos, calendarios, colores, Inbox, tema, preferencias y cola local
+            de recordatorios (sin tokens ni claves privadas).
+          </p>
+
+          <div className="settings-actions">
+            <button type="button" className="primary" onClick={handleExportBackup}>
+              Exportar copia de seguridad
+            </button>
+            <button type="button" className="secondary" onClick={handleTriggerImport}>
+              Importar copia de seguridad
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="sr-only-input"
+              aria-label="Seleccionar archivo JSON de copia de seguridad"
+              onChange={(event) => void handleImportFileChange(event)}
+            />
+          </div>
+
+          {pendingImport && (
+            <div className="backup-confirm" role="alertdialog" aria-label="Confirmar importación">
+              <strong>Confirmar restauración de copia de seguridad</strong>
+              <p>
+                Archivo validado: <code>{pendingImport.fileName}</code>
+              </p>
+              <ul>
+                <li>Tareas: {pendingImport.summary.tasksCount}</li>
+                <li>Eventos: {pendingImport.summary.eventsCount}</li>
+                <li>Calendarios: {pendingImport.summary.calendarsCount}</li>
+                <li>Inbox: {pendingImport.summary.inboxCount}</li>
+                <li>Recordatorios en cola: {pendingImport.summary.remindersCount}</li>
+                <li>Tema: {pendingImport.summary.theme === 'dark' ? 'Oscuro' : 'Claro'}</li>
+              </ul>
+              <p className="backup-warning">
+                Esta acción sobrescribirá los datos locales actuales de este dispositivo.
+              </p>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setPendingImport(null)}
+                >
+                  Cancelar
+                </button>
+                <button type="button" className="danger-btn" onClick={handleConfirmImport}>
+                  Confirmar importación
+                </button>
+              </div>
+            </div>
+          )}
+
+          {backupMessage && (
+            <p
+              className={
+                backupMessage.tone === 'error' ? 'form-error backup-status' : 'settings-feedback'
+              }
+              role="status"
+            >
+              {backupMessage.text}
+            </p>
+          )}
         </Card>
 
         <Card title="Preferencias generales" narrow>

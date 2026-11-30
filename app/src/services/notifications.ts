@@ -203,7 +203,12 @@ export async function syncReminderQueueWithBackend(
   accessToken?: string,
 ): Promise<{ syncedCount: number }> {
   const env = getPushEnvironmentStatus()
-  if (!navigator.onLine || !env.isBackendConfigured || !accessToken) {
+  if (
+    !navigator.onLine ||
+    !env.isBackendConfigured ||
+    !env.isStableOriginReady ||
+    !accessToken
+  ) {
     return { syncedCount: 0 }
   }
 

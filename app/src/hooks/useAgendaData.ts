@@ -353,6 +353,10 @@ export function useAgendaData() {
     setReminderQueue(agendaStorage.loadReminderQueue())
   }, [])
 
+  const reloadReminderQueue = useCallback(() => {
+    setReminderQueue(agendaStorage.loadReminderQueue())
+  }, [])
+
   return {
     tasks,
     events,
@@ -374,5 +378,6 @@ export function useAgendaData() {
     deleteInboxItem,
     convertInboxToTask,
     reloadFromStorage,
+    reloadReminderQueue,
   }
 }
