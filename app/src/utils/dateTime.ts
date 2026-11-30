@@ -123,6 +123,107 @@ export function diffDays(fromDateKey: string, toDateKey: string): number {
   return Math.round((b - a) / 86_400_000)
 }
 
+export function getDaysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+export function buildDateKey(year: number, month: number, day: number): string {
+  return `${year}-${pad2(month)}-${pad2(day)}`
+}
+
+export function addMonthsClamped(dateKey: string, deltaMonths: number, anchorDay?: number): string {
+  const { year, month, day } = parseDateKey(dateKey)
+  const targetDayBase = anchorDay ?? day
+  const totalMonths = year * 12 + (month - 1) + deltaMonths
+  const targetYear = Math.floor(totalMonths / 12)
+  const targetMonth = ((totalMonths % 12) + 12) % 12 + 1
+  const clampedDay = Math.min(targetDayBase, getDaysInMonth(targetYear, targetMonth))
+  return buildDateKey(targetYear, targetMonth, clampedDay)
+}
+
+export function addYearsClamped(
+  dateKey: string,
+  deltaYears: number,
+  anchorMonth?: number,
+  anchorDay?: number,
+): string {
+  const { year, month, day } = parseDateKey(dateKey)
+  const targetYear = year + deltaYears
+  const targetMonth = anchorMonth ?? month
+  const targetDayBase = anchorDay ?? day
+  const clampedDay = Math.min(targetDayBase, getDaysInMonth(targetYear, targetMonth))
+  return buildDateKey(targetYear, targetMonth, clampedDay)
+}
+
+export function getRangeDates(startDateKey: string, count: number): WeekDayInfo[] {
+  return Array.from({ length: count }, (_, index) => {
+    const key = addDays(startDateKey, index)
+    const utc = dateKeyToUtcNoon(key)
+    const mondayIndex = (utc.getUTCDay() + 6) % 7
+    const { day } = parseDateKey(key)
+    return {
+      dateKey: key,
+      shortLetter: WEEKDAY_LETTERS[mondayIndex],
+      shortName: WEEKDAY_NAMES[mondayIndex],
+      dayNumber: day,
+    }
+  })
+}
+
+export interface MonthGridCell {
+  dateKey: string
+  dayNumber: number
+  inCurrentMonth: boolean
+}
+
+export function getMonthGridDates(year: number, month: number): MonthGridCell[] {
+  const firstOfMonth = buildDateKey(year, month, 1)
+  const firstUtc = dateKeyToUtcNoon(firstOfMonth)
+  const mondayIndex = (firstUtc.getUTCDay() + 6) % 7
+  const gridStart = addDays(firstOfMonth, -mondayIndex)
+
+  return Array.from({ length: 42 }, (_, index) => {
+    const key = addDays(gridStart, index)
+    const parsed = parseDateKey(key)
+    return {
+      dateKey: key,
+      dayNumber: parsed.day,
+      inCurrentMonth: parsed.year === year && parsed.month === month,
+    }
+  })
+}
+
+export function formatMonthNameEs(month: number): string {
+  const name = MONTHS_FULL[month - 1] ?? ''
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)}`
+}
+
+export function formatDayColumnHeaderEs(
+  dateKey: string,
+  todayKey: string,
+): { title: string; subtitle: string; isToday: boolean } {
+  const delta = diffDays(todayKey, dateKey)
+  const utc = dateKeyToUtcNoon(dateKey)
+  const weekday = WEEKDAYS_FULL[utc.getUTCDay()] ?? ''
+  const { month, day } = parseDateKey(dateKey)
+  const shortDate = `${day} ${MONTHS_SHORT[month - 1] ?? ''}`
+
+  if (delta === 0) return { title: 'Hoy', subtitle: `${weekday}, ${shortDate}`, isToday: true }
+  if (delta === 1) return { title: 'Mañana', subtitle: `${weekday}, ${shortDate}`, isToday: false }
+  if (delta === -1) return { title: 'Ayer', subtitle: `${weekday}, ${shortDate}`, isToday: false }
+  return { title: weekday, subtitle: shortDate, isToday: false }
+}
+
+export function formatTimestampEs(isoTimestamp: string | undefined): string {
+  if (!isoTimestamp) return '—'
+  const date = new Date(isoTimestamp)
+  if (Number.isNaN(date.getTime())) return '—'
+  const bogota = getBogotaNow(date)
+  const { day, month, year } = bogota
+  const time = formatTime12h(minutesToTime(bogota.totalMinutes))
+  return `${day} ${MONTHS_SHORT[month - 1] ?? ''} ${year} · ${time}`
+}
+
 export function getWeekDates(referenceDateKey: string): WeekDayInfo[] {
   const utc = dateKeyToUtcNoon(referenceDateKey)
   const sundayZeroDay = utc.getUTCDay()

@@ -10,17 +10,21 @@ import type {
   CalendarEventItem,
   HabitItem,
   PageId,
+  TaskDisplayItem,
   TaskItem,
   TaskPriority,
 } from '../types/agenda'
 import type { BogotaNow } from '../utils/dateTime'
 import {
+  addDays,
   formatMinutes12h,
   formatShortDueDate,
+  formatTime12h,
   formatTodaySubtitleEs,
   getUpcomingEventsWithinHours,
   getWeekDates,
 } from '../utils/dateTime'
+import { expandTasksForRange, RECURRENCE_SHORT_LABELS } from '../utils/recurrence'
 
 interface TodayPageProps {
   now: BogotaNow
@@ -29,8 +33,8 @@ interface TodayPageProps {
   calendars: CalendarCategory[]
   calendarColorMap: Record<string, string>
   habits: HabitItem[]
-  onToggleTask: (taskId: string) => void
-  onEditTask: (task: TaskItem) => void
+  onToggleTask: (task: TaskDisplayItem) => void
+  onOpenTaskDetail: (task: TaskDisplayItem) => void
   onCreateTaskForToday: () => void
   onCreateEventAt: (dateKey: string, suggestedHour?: number) => void
   onEditEvent: (event: CalendarEventItem) => void
@@ -63,7 +67,7 @@ export function TodayPage({
   calendarColorMap,
   habits,
   onToggleTask,
-  onEditTask,
+  onOpenTaskDetail,
   onCreateTaskForToday,
   onCreateEventAt,
   onEditEvent,
@@ -79,14 +83,37 @@ export function TodayPage({
   const windowEndMinutes = now.totalMinutes + TODAY_WINDOW_HOURS * 60
   const windowRangeLabel = `${formatMinutes12h(windowStartMinutes)} – ${formatMinutes12h(windowEndMinutes)}`
 
-  const visibleEvents = useMemo(() => {
-    const visibleIds = new Set(calendars.filter((c) => c.visible).map((c) => c.id))
-    return events.filter((event) => visibleIds.has(event.calendarId ?? DEFAULT_CALENDAR_ID))
-  }, [events, calendars])
+  const visibleCalendarIds = useMemo(
+    () => new Set(calendars.filter((c) => c.visible).map((c) => c.id)),
+    [calendars],
+  )
+
+  const visibleEvents = useMemo(
+    () =>
+      events.filter((event) =>
+        visibleCalendarIds.has(event.calendarId ?? DEFAULT_CALENDAR_ID),
+      ),
+    [events, visibleCalendarIds],
+  )
+
+  const expandedTasks = useMemo(
+    () => expandTasksForRange(tasks, addDays(now.dateKey, -7), addDays(now.dateKey, 14)),
+    [tasks, now.dateKey],
+  )
+
+  const todayTimedTasks = useMemo(
+    () =>
+      expandedTasks.filter((task) => {
+        if (!task.dueDate || !task.dueTime) return false
+        if (task.calendarId && !visibleCalendarIds.has(task.calendarId)) return false
+        return task.dueDate === now.dateKey || task.dueDate === addDays(now.dateKey, 1)
+      }),
+    [expandedTasks, visibleCalendarIds, now.dateKey],
+  )
 
   const pendingTasks = useMemo(
     () =>
-      tasks
+      expandedTasks
         .filter((task) => !task.completed)
         .sort((a, b) => {
           if (PRIORITY_RANK[a.priority] !== PRIORITY_RANK[b.priority]) {
@@ -99,7 +126,7 @@ export function TodayPage({
           if (!a.dueDate && b.dueDate) return 1
           return b.createdAt.localeCompare(a.createdAt)
         }),
-    [tasks],
+    [expandedTasks],
   )
 
   const priorityTasks = useMemo(() => {
@@ -155,6 +182,7 @@ export function TodayPage({
             <div className="today-timeline-wrap">
               <EventTimeline
                 events={visibleEvents}
+                timedTasks={todayTimedTasks}
                 calendarColorMap={calendarColorMap}
                 baseDate={now.dateKey}
                 windowStartMinutes={windowStartMinutes}
@@ -166,6 +194,8 @@ export function TodayPage({
                 onCreateEventAt={onCreateEventAt}
                 onEditEvent={onEditEvent}
                 onUpdateEvent={onUpdateEvent}
+                onOpenTask={onOpenTaskDetail}
+                onToggleTask={onToggleTask}
               />
             </div>
 
@@ -190,37 +220,41 @@ export function TodayPage({
           >
             {priorityTasks.length > 0 ? (
               <div>
-                {priorityTasks.map((task) => (
-                  <div className="task" key={task.id}>
-                    <button
-                      type="button"
-                      className={`check${task.completed ? ' done' : ''}`}
-                      aria-pressed={task.completed}
-                      aria-label={`Marcar tarea: ${task.title}`}
-                      onClick={() => onToggleTask(task.id)}
-                    >
-                      {task.completed ? '✓' : ''}
-                    </button>
+                {priorityTasks.map((task) => {
+                  const recurrenceRule = task.effectiveRecurrenceRule ?? task.recurrenceRule
+                  return (
+                    <div className="task" key={task.id}>
+                      <button
+                        type="button"
+                        className={`check${task.completed ? ' done' : ''}`}
+                        aria-pressed={task.completed}
+                        aria-label={`Marcar tarea: ${task.title}`}
+                        onClick={() => onToggleTask(task)}
+                      >
+                        {task.completed ? '✓' : ''}
+                      </button>
 
-                    <button
-                      type="button"
-                      className="task-text task-row-btn"
-                      onClick={() => onEditTask(task)}
-                    >
-                      <div className={`task-title${task.completed ? ' done' : ''}`}>
-                        {task.title}
-                      </div>
-                      <div className="task-meta">
-                        {formatShortDueDate(task.dueDate, now.dateKey)}
-                        {task.dueTime ? ` · ${task.dueTime}` : ''}
-                      </div>
-                    </button>
+                      <button
+                        type="button"
+                        className="task-text task-row-btn"
+                        onClick={() => onOpenTaskDetail(task)}
+                      >
+                        <div className={`task-title${task.completed ? ' done' : ''}`}>
+                          {task.title}
+                        </div>
+                        <div className="task-meta">
+                          {formatShortDueDate(task.dueDate, now.dateKey)}
+                          {task.dueTime ? ` · ${formatTime12h(task.dueTime)}` : ''}
+                          {recurrenceRule ? ` · ↻ ${RECURRENCE_SHORT_LABELS[recurrenceRule]}` : ''}
+                        </div>
+                      </button>
 
-                    <span className={`priority priority--${task.priority}`}>
-                      {PRIORITY_LABEL[task.priority]}
-                    </span>
-                  </div>
-                ))}
+                      <span className={`priority priority--${task.priority}`}>
+                        {PRIORITY_LABEL[task.priority]}
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             ) : (
               <div className="empty">
@@ -280,7 +314,7 @@ export function TodayPage({
       </div>
 
       <p className="task-meta demo-footnote">
-        Tareas, Calendario, Calendarios personalizados e Inbox se guardan localmente en tu dispositivo. Proyectos y Hábitos aún usan datos de prueba.
+        Tus tareas se sincronizan con Supabase cuando tienes sesión activa y siguen disponibles sin conexión. Proyectos y Hábitos aún usan datos de prueba.
       </p>
     </>
   )

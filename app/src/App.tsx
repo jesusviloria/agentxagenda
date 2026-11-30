@@ -4,7 +4,6 @@ import { Topbar } from './components/layout/Topbar'
 import { CalendarManagerModal } from './components/modals/CalendarManagerModal'
 import { EventModal } from './components/modals/EventModal'
 import { InboxCaptureModal } from './components/modals/InboxCaptureModal'
-import { TaskModal } from './components/modals/TaskModal'
 import { MOCK_TODAY_HABITS, PAGE_META } from './data/mockData'
 import { useAgendaData } from './hooks/useAgendaData'
 import { useAppUpdate } from './hooks/useAppUpdate'
@@ -15,6 +14,8 @@ import { CalendarPage } from './pages/CalendarPage'
 import { InboxPage } from './pages/InboxPage'
 import { PlaceholderPage } from './pages/PlaceholderPage'
 import { SettingsPage } from './pages/SettingsPage'
+import { TaskDetailPage } from './pages/TaskDetailPage'
+import { TaskFormPage } from './pages/TaskFormPage'
 import { TasksPage } from './pages/TasksPage'
 import { TodayPage } from './pages/TodayPage'
 import type { AgendaBackupFile } from './services/backup'
@@ -27,18 +28,37 @@ import type {
   HabitItem,
   NotificationPreferences,
   PageId,
+  TaskDisplayItem,
+  TaskEditScope,
   TaskInput,
-  TaskItem,
   TaskPriority,
 } from './types/agenda'
-import { getBogotaNow, getDefaultEventTimes } from './utils/dateTime'
+import { addDays, getBogotaNow, getDefaultEventTimes } from './utils/dateTime'
+import {
+  buildPostSeriesSaveSnapshot,
+  expandTasksForRange,
+  resolveSeriesMasterForEdit,
+} from './utils/recurrence'
 
-interface TaskModalState {
-  isOpen: boolean
-  task: TaskItem | null
-  defaultDueDate: string
-  defaultPriority: TaskPriority
-}
+type TaskScreenState =
+  | {
+      kind: 'detail'
+      taskSnapshot: TaskDisplayItem
+      returnPage: PageId
+    }
+  | {
+      kind: 'create'
+      defaultDueDate: string
+      defaultPriority: TaskPriority
+      returnPage: PageId
+    }
+  | {
+      kind: 'edit'
+      task: TaskDisplayItem
+      originTask: TaskDisplayItem
+      scope: TaskEditScope
+      returnPage: PageId
+    }
 
 interface EventModalState {
   isOpen: boolean
@@ -61,6 +81,7 @@ export function App() {
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() =>
     agendaStorage.loadNotificationPrefs(),
   )
+  const [taskScreen, setTaskScreen] = useState<TaskScreenState | null>(null)
 
   const {
     tasks,
@@ -68,9 +89,13 @@ export function App() {
     inboxItems,
     calendars,
     reminderQueue,
+    taskSyncStatus,
+    pendingTaskSyncCount,
+    syncTasksNow,
     addTask,
     updateTask,
     toggleTask,
+    rescheduleTask,
     deleteTask,
     addEvent,
     updateEvent,
@@ -84,7 +109,11 @@ export function App() {
     convertInboxToTask,
     reloadFromStorage,
     reloadReminderQueue,
-  } = useAgendaData()
+  } = useAgendaData({
+    userId: auth.session?.user?.id ?? null,
+    isOnline,
+    isSupabaseConfigured: auth.isConfigured,
+  })
 
   const calendarColorMap = useMemo(() => {
     const map: Record<string, string> = {}
@@ -96,13 +125,6 @@ export function App() {
 
   const [isCaptureOpen, setIsCaptureOpen] = useState(false)
   const [isCalendarManagerOpen, setIsCalendarManagerOpen] = useState(false)
-
-  const [taskModal, setTaskModal] = useState<TaskModalState>({
-    isOpen: false,
-    task: null,
-    defaultDueDate: '',
-    defaultPriority: 'media',
-  })
 
   const [eventModal, setEventModal] = useState<EventModalState>(() => {
     const defaults = getDefaultEventTimes(now)
@@ -147,6 +169,33 @@ export function App() {
     }
   }, [isOnline, auth.session, pendingReminderCount, reloadReminderQueue])
 
+  // Resolver la versión viva de la tarea abierta en pantalla completa de detalle
+  const resolvedDetailTask = useMemo<TaskDisplayItem | null>(() => {
+    if (taskScreen?.kind !== 'detail') return null
+    const snap = taskScreen.taskSnapshot
+    const focusDate = snap.dueDate ?? snap.occurrenceDate ?? now.dateKey
+    const expanded = expandTasksForRange(
+      tasks,
+      addDays(focusDate, -30),
+      addDays(focusDate, 30),
+    )
+
+    const exact = expanded.find((item) => item.id === snap.id)
+    if (exact) return exact
+
+    if (snap.parentTaskId && snap.occurrenceDate) {
+      const byOccurrence = expanded.find(
+        (item) =>
+          item.parentTaskId === snap.parentTaskId &&
+          item.occurrenceDate === snap.occurrenceDate,
+      )
+      if (byOccurrence) return byOccurrence
+    }
+
+    const rawMatch = tasks.find((t) => t.id === snap.id && !t.deletedAt)
+    return rawMatch ?? null
+  }, [taskScreen, tasks, now.dateKey])
+
   // Navegación profunda al abrir la app desde una notificación push (URL o mensaje del SW)
   useEffect(() => {
     const handleNotificationTarget = (
@@ -155,6 +204,7 @@ export function App() {
       dateParam: string | null,
     ) => {
       if (itemType === 'event') {
+        setTaskScreen(null)
         if (dateParam) setSelectedCalendarDate(dateParam)
         setActivePage('calendar')
         if (itemId) {
@@ -173,13 +223,18 @@ export function App() {
       } else if (itemType === 'task') {
         setActivePage('tasks')
         if (itemId) {
-          const match = tasks.find((t) => t.id === itemId)
+          const refDate = dateParam || now.dateKey
+          const expanded = expandTasksForRange(
+            tasks,
+            addDays(refDate, -14),
+            addDays(refDate, 30),
+          )
+          const match = expanded.find((t) => t.id === itemId)
           if (match) {
-            setTaskModal({
-              isOpen: true,
-              task: match,
-              defaultDueDate: match.dueDate ?? '',
-              defaultPriority: match.priority,
+            setTaskScreen({
+              kind: 'detail',
+              taskSnapshot: match,
+              returnPage: 'tasks',
             })
           }
         }
@@ -205,6 +260,11 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const handleSelectPage = (page: PageId) => {
+    setTaskScreen(null)
+    setActivePage(page)
+  }
+
   const handleUpdateNotificationPrefs = (next: NotificationPreferences) => {
     setNotificationPrefs(next)
     agendaStorage.saveNotificationPrefs(next)
@@ -216,29 +276,80 @@ export function App() {
     setThemeMode(backup.data.theme)
   }
 
-  const openCreateTask = (defaultDueDate = '', defaultPriority: TaskPriority = 'media') => {
-    setTaskModal({
-      isOpen: true,
-      task: null,
+  // Navegación de pantallas completas de tareas (CERO modales / pop-ups)
+  const openCreateTaskScreen = (
+    defaultDueDate = '',
+    defaultPriority: TaskPriority = 'media',
+    returnPage: PageId = activePage,
+  ) => {
+    setTaskScreen({
+      kind: 'create',
       defaultDueDate,
       defaultPriority,
+      returnPage,
     })
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
-  const openEditTask = (task: TaskItem) => {
-    setTaskModal({
-      isOpen: true,
-      task,
-      defaultDueDate: task.dueDate ?? '',
-      defaultPriority: task.priority,
+  const openTaskDetailScreen = (task: TaskDisplayItem, returnPage: PageId = activePage) => {
+    setTaskScreen({
+      kind: 'detail',
+      taskSnapshot: task,
+      returnPage,
     })
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
-  const handleSaveTask = (input: TaskInput) => {
-    if (taskModal.task) {
-      updateTask(taskModal.task.id, input)
-    } else {
+  const openEditTaskScreen = (
+    task: TaskDisplayItem,
+    scope: TaskEditScope,
+    returnPage: PageId,
+  ) => {
+    const editTarget =
+      scope === 'series' ? resolveSeriesMasterForEdit(tasks, task) : task
+    setTaskScreen({
+      kind: 'edit',
+      task: editTarget,
+      originTask: task,
+      scope,
+      returnPage,
+    })
+    window.scrollTo({ top: 0, behavior: 'auto' })
+  }
+
+  const handleSaveTaskForm = (input: TaskInput) => {
+    if (!taskScreen) return
+    if (taskScreen.kind === 'create') {
       addTask(input)
+      setActivePage(taskScreen.returnPage)
+      setTaskScreen(null)
+      return
+    }
+
+    if (taskScreen.kind === 'edit') {
+      const saved = updateTask(taskScreen.task, input, taskScreen.scope)
+      if (saved) {
+        const nextSnapshot: TaskDisplayItem =
+          taskScreen.scope === 'series'
+            ? buildPostSeriesSaveSnapshot(saved, taskScreen.originTask)
+            : {
+                ...saved,
+                isVirtualOccurrence: false,
+                seriesMasterId: taskScreen.task.seriesMasterId ?? saved.parentTaskId ?? null,
+                effectiveRecurrenceRule:
+                  taskScreen.task.effectiveRecurrenceRule ?? saved.recurrenceRule ?? null,
+                effectiveRecurrenceEndDate:
+                  taskScreen.task.effectiveRecurrenceEndDate ?? saved.recurrenceEndDate ?? null,
+              }
+
+        setTaskScreen({
+          kind: 'detail',
+          taskSnapshot: nextSnapshot,
+          returnPage: taskScreen.returnPage,
+        })
+      } else {
+        setTaskScreen(null)
+      }
     }
   }
 
@@ -275,6 +386,7 @@ export function App() {
   }
 
   const handleOpenCalendarOnDate = (dateKey: string) => {
+    setTaskScreen(null)
     setSelectedCalendarDate(dateKey)
     setActivePage('calendar')
   }
@@ -287,13 +399,21 @@ export function App() {
     )
   }
 
+  const topbarSectionTitle = taskScreen
+    ? taskScreen.kind === 'create'
+      ? 'Nueva tarea'
+      : taskScreen.kind === 'edit'
+        ? 'Editar tarea'
+        : 'Detalle de tarea'
+    : PAGE_META[activePage].title
+
   return (
     <div className="app">
-      <Sidebar activePage={activePage} onSelectPage={setActivePage} />
+      <Sidebar activePage={activePage} onSelectPage={handleSelectPage} />
 
       <main className="main">
         <Topbar
-          sectionTitle={PAGE_META[activePage].title}
+          sectionTitle={topbarSectionTitle}
           searchQuery={searchQuery}
           theme={theme}
           isOnline={isOnline}
@@ -321,111 +441,182 @@ export function App() {
           </div>
         )}
 
-        {activePage === 'today' && (
-          <TodayPage
-            now={now}
-            tasks={tasks}
-            events={events}
+        {taskScreen?.kind === 'detail' && resolvedDetailTask ? (
+          <TaskDetailPage
+            task={resolvedDetailTask}
+            todayKey={now.dateKey}
             calendars={calendars}
-            calendarColorMap={calendarColorMap}
-            habits={habits}
-            onToggleTask={toggleTask}
-            onEditTask={openEditTask}
-            onCreateTaskForToday={() => openCreateTask(now.dateKey, 'alta')}
-            onCreateEventAt={openCreateEvent}
-            onEditEvent={openEditEvent}
-            onUpdateEvent={updateEvent}
-            onOpenCalendarOnDate={handleOpenCalendarOnDate}
-            onToggleHabit={handleToggleHabit}
-            onNavigate={setActivePage}
-          />
-        )}
-
-        {activePage === 'inbox' && (
-          <InboxPage
-            items={inboxItems}
-            now={now}
-            searchQuery={searchQuery}
-            onCaptureItem={addInboxItem}
-            onDeleteItem={deleteInboxItem}
-            onConvertToTask={convertInboxToTask}
-            onOpenCaptureModal={() => setIsCaptureOpen(true)}
-            onNavigate={setActivePage}
-          />
-        )}
-
-        {activePage === 'tasks' && (
-          <TasksPage
-            tasks={tasks}
-            now={now}
-            searchQuery={searchQuery}
-            onToggleTask={toggleTask}
-            onCreateTask={() => openCreateTask('', 'media')}
-            onEditTask={openEditTask}
-            onDeleteTask={deleteTask}
-          />
-        )}
-
-        {activePage === 'calendar' && (
-          <CalendarPage
-            events={events}
-            calendars={calendars}
-            calendarColorMap={calendarColorMap}
-            now={now}
-            selectedDate={selectedCalendarDate}
-            onSelectDate={setSelectedCalendarDate}
-            onCreateEvent={openCreateEvent}
-            onEditEvent={openEditEvent}
-            onUpdateEvent={updateEvent}
-            onOpenCalendarManager={() => setIsCalendarManagerOpen(true)}
-          />
-        )}
-
-        {activePage === 'settings' && (
-          <SettingsPage
-            auth={{
-              isConfigured: auth.isConfigured,
-              isInitializing: auth.isInitializing,
-              userEmail: auth.userEmail,
-              status: auth.status,
-              pendingEmail: auth.pendingEmail,
-              errorMessage: auth.errorMessage,
-              onSendEmailAccess: auth.sendEmailAccess,
-              onVerifyOtpCode: auth.verifyOtpCode,
-              onResetEmailFlow: auth.resetEmailFlow,
-              onSignOut: auth.signOut,
+            backLabel={PAGE_META[taskScreen.returnPage].title}
+            onBack={() => {
+              setActivePage(taskScreen.returnPage)
+              setTaskScreen(null)
             }}
-            notificationPrefs={notificationPrefs}
-            reminderQueue={reminderQueue}
-            onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
-            onBackupRestored={handleBackupRestored}
-            onReminderQueueUpdated={reloadReminderQueue}
+            onToggleComplete={toggleTask}
+            onEdit={(task, scope) => openEditTaskScreen(task, scope, taskScreen.returnPage)}
+            onReschedule={(task, nextDate) => {
+              rescheduleTask(task, nextDate)
+              setTaskScreen({
+                kind: 'detail',
+                taskSnapshot: { ...task, dueDate: nextDate, dueTime: nextDate ? task.dueTime : undefined },
+                returnPage: taskScreen.returnPage,
+              })
+            }}
+            onDelete={(task, scope) => {
+              deleteTask(task, scope)
+              setActivePage(taskScreen.returnPage)
+              setTaskScreen(null)
+            }}
           />
-        )}
+        ) : taskScreen?.kind === 'create' ? (
+          <TaskFormPage
+            key={`create:${taskScreen.defaultDueDate}:${taskScreen.defaultPriority}`}
+            mode="create"
+            scope="single"
+            initialTask={null}
+            defaultDueDate={taskScreen.defaultDueDate}
+            defaultPriority={taskScreen.defaultPriority}
+            defaultTaskReminderMinutes={notificationPrefs.defaultTaskLeadMinutes}
+            todayKey={now.dateKey}
+            calendars={calendars}
+            backLabel={PAGE_META[taskScreen.returnPage].title}
+            onCancel={() => {
+              setActivePage(taskScreen.returnPage)
+              setTaskScreen(null)
+            }}
+            onSave={handleSaveTaskForm}
+          />
+        ) : taskScreen?.kind === 'edit' ? (
+          <TaskFormPage
+            key={`edit:${taskScreen.task.id}:${taskScreen.scope}`}
+            mode="edit"
+            scope={taskScreen.scope}
+            initialTask={taskScreen.task}
+            defaultDueDate={taskScreen.task.dueDate ?? ''}
+            defaultPriority={taskScreen.task.priority}
+            defaultTaskReminderMinutes={notificationPrefs.defaultTaskLeadMinutes}
+            todayKey={now.dateKey}
+            calendars={calendars}
+            backLabel="Detalle"
+            onCancel={() =>
+              setTaskScreen({
+                kind: 'detail',
+                taskSnapshot: taskScreen.originTask,
+                returnPage: taskScreen.returnPage,
+              })
+            }
+            onSave={handleSaveTaskForm}
+          />
+        ) : (
+          <>
+            {activePage === 'today' && (
+              <TodayPage
+                now={now}
+                tasks={tasks}
+                events={events}
+                calendars={calendars}
+                calendarColorMap={calendarColorMap}
+                habits={habits}
+                onToggleTask={toggleTask}
+                onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'today')}
+                onCreateTaskForToday={() => openCreateTaskScreen(now.dateKey, 'alta', 'today')}
+                onCreateEventAt={openCreateEvent}
+                onEditEvent={openEditEvent}
+                onUpdateEvent={updateEvent}
+                onOpenCalendarOnDate={handleOpenCalendarOnDate}
+                onToggleHabit={handleToggleHabit}
+                onNavigate={handleSelectPage}
+              />
+            )}
 
-        {activePage !== 'today' &&
-          activePage !== 'inbox' &&
-          activePage !== 'tasks' &&
-          activePage !== 'calendar' &&
-          activePage !== 'settings' && <PlaceholderPage page={activePage} />}
+            {activePage === 'inbox' && (
+              <InboxPage
+                items={inboxItems}
+                now={now}
+                searchQuery={searchQuery}
+                onCaptureItem={addInboxItem}
+                onDeleteItem={deleteInboxItem}
+                onConvertToTask={convertInboxToTask}
+                onOpenCaptureModal={() => setIsCaptureOpen(true)}
+                onNavigate={handleSelectPage}
+              />
+            )}
+
+            {activePage === 'tasks' && (
+              <TasksPage
+                tasks={tasks}
+                calendars={calendars}
+                calendarColorMap={calendarColorMap}
+                now={now}
+                searchQuery={searchQuery}
+                syncStatus={taskSyncStatus}
+                pendingSyncCount={pendingTaskSyncCount}
+                onSyncNow={() => void syncTasksNow()}
+                onToggleTask={toggleTask}
+                onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'tasks')}
+                onCreateTaskScreen={(dateKey) =>
+                  openCreateTaskScreen(dateKey ?? '', 'media', 'tasks')
+                }
+                onQuickCreateTask={addTask}
+                onRescheduleTask={rescheduleTask}
+              />
+            )}
+
+            {activePage === 'calendar' && (
+              <CalendarPage
+                events={events}
+                tasks={tasks}
+                calendars={calendars}
+                calendarColorMap={calendarColorMap}
+                now={now}
+                selectedDate={selectedCalendarDate}
+                onSelectDate={setSelectedCalendarDate}
+                onCreateEvent={openCreateEvent}
+                onCreateTaskOnDate={(dateKey) =>
+                  openCreateTaskScreen(dateKey, 'media', 'calendar')
+                }
+                onEditEvent={openEditEvent}
+                onUpdateEvent={updateEvent}
+                onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'calendar')}
+                onToggleTask={toggleTask}
+                onOpenCalendarManager={() => setIsCalendarManagerOpen(true)}
+              />
+            )}
+
+            {activePage === 'settings' && (
+              <SettingsPage
+                auth={{
+                  isConfigured: auth.isConfigured,
+                  isInitializing: auth.isInitializing,
+                  userEmail: auth.userEmail,
+                  status: auth.status,
+                  pendingEmail: auth.pendingEmail,
+                  errorMessage: auth.errorMessage,
+                  onSendEmailAccess: auth.sendEmailAccess,
+                  onVerifyOtpCode: auth.verifyOtpCode,
+                  onResetEmailFlow: auth.resetEmailFlow,
+                  onSignOut: auth.signOut,
+                }}
+                notificationPrefs={notificationPrefs}
+                reminderQueue={reminderQueue}
+                onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
+                onBackupRestored={handleBackupRestored}
+                onReminderQueueUpdated={reloadReminderQueue}
+              />
+            )}
+
+            {activePage !== 'today' &&
+              activePage !== 'inbox' &&
+              activePage !== 'tasks' &&
+              activePage !== 'calendar' &&
+              activePage !== 'settings' && <PlaceholderPage page={activePage} />}
+          </>
+        )}
       </main>
 
       <InboxCaptureModal
         isOpen={isCaptureOpen}
         onClose={() => setIsCaptureOpen(false)}
         onCapture={addInboxItem}
-      />
-
-      <TaskModal
-        isOpen={taskModal.isOpen}
-        todayKey={now.dateKey}
-        initialTask={taskModal.task}
-        defaultDueDate={taskModal.defaultDueDate}
-        defaultPriority={taskModal.defaultPriority}
-        defaultTaskReminderMinutes={notificationPrefs.defaultTaskLeadMinutes}
-        onClose={() => setTaskModal((current) => ({ ...current, isOpen: false }))}
-        onSave={handleSaveTask}
-        onDelete={deleteTask}
       />
 
       <EventModal

@@ -26,24 +26,64 @@ export type TaskPriority = 'alta' | 'media' | 'baja'
 
 export type TaskFilter = 'all' | 'pending' | 'completed'
 
+export type TaskRecurrenceRule = 'daily' | 'weekly' | 'monthly' | 'yearly'
+
+export type TaskEditScope = 'single' | 'series'
+
+export type TaskSyncStatus =
+  | 'synced'
+  | 'syncing'
+  | 'pending'
+  | 'offline'
+  | 'local_only'
+  | 'error'
+
+export type CalendarViewMode = 'day' | '3days' | 'week' | 'month' | 'year'
+
 export interface TaskItem {
   id: string
   title: string
+  description?: string
   dueDate?: string
   dueTime?: string
+  calendarId?: string
   reminderMinutesBefore?: number | null
   priority: TaskPriority
   completed: boolean
+  completedAt?: string
   createdAt: string
+  updatedAt?: string
+  recurrenceRule?: TaskRecurrenceRule | null
+  recurrenceEndDate?: string | null
+  parentTaskId?: string | null
+  occurrenceDate?: string | null
+  deletedAt?: string | null
+}
+
+export interface TaskDisplayItem extends TaskItem {
+  isVirtualOccurrence?: boolean
+  seriesMasterId?: string | null
+  effectiveRecurrenceRule?: TaskRecurrenceRule | null
+  effectiveRecurrenceEndDate?: string | null
 }
 
 export interface TaskInput {
   title: string
+  description?: string
   dueDate?: string
   dueTime?: string
+  calendarId?: string
   reminderMinutesBefore?: number | null
   priority: TaskPriority
   completed?: boolean
+  recurrenceRule?: TaskRecurrenceRule | null
+  recurrenceEndDate?: string | null
+}
+
+export interface TaskSyncQueueItem {
+  taskId: string
+  action: 'upsert' | 'delete'
+  updatedAt: string
 }
 
 export interface InboxItem {

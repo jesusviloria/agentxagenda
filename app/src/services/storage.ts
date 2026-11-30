@@ -6,6 +6,7 @@ import type {
   NotificationPreferences,
   QueuedReminderOperation,
   TaskItem,
+  TaskSyncQueueItem,
 } from '../types/agenda'
 
 // Claves existentes (NO modificar para conservar todos los datos del usuario)
@@ -13,11 +14,13 @@ const STORAGE_KEYS = {
   tasks: 'agenda_agentx_tasks_v1',
   events: 'agenda_agentx_events_v1',
   inbox: 'agenda_agentx_inbox_v1',
-  // Claves nuevas aditivas para calendarios y notificaciones/recordatorios
+  // Claves aditivas para calendarios, notificaciones, sincronización de tareas y zoom
   calendars: 'agenda_agentx_calendars_v1',
   calendarsSeeded: 'agenda_agentx_calendars_seeded_v1',
   notificationPrefs: 'agenda_agentx_notification_prefs_v1',
   reminderQueue: 'agenda_agentx_reminder_queue_v1',
+  taskSyncQueue: 'agenda_agentx_task_sync_queue_v1',
+  calendarZoom: 'agenda_agentx_cal_zoom_v1',
 } as const
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
@@ -34,17 +37,50 @@ function isValidTask(value: unknown): value is TaskItem {
   if (!isRecord(value)) return false
   const priorityValid =
     value.priority === 'alta' || value.priority === 'media' || value.priority === 'baja'
+  const recurrenceValid =
+    value.recurrenceRule === undefined ||
+    value.recurrenceRule === null ||
+    value.recurrenceRule === 'daily' ||
+    value.recurrenceRule === 'weekly' ||
+    value.recurrenceRule === 'monthly' ||
+    value.recurrenceRule === 'yearly'
   return (
     typeof value.id === 'string' &&
     typeof value.title === 'string' &&
     typeof value.completed === 'boolean' &&
     typeof value.createdAt === 'string' &&
     priorityValid &&
+    recurrenceValid &&
+    (value.description === undefined || typeof value.description === 'string') &&
     (value.dueDate === undefined || typeof value.dueDate === 'string') &&
     (value.dueTime === undefined || typeof value.dueTime === 'string') &&
+    (value.calendarId === undefined || typeof value.calendarId === 'string') &&
+    (value.completedAt === undefined || typeof value.completedAt === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.recurrenceEndDate === undefined ||
+      value.recurrenceEndDate === null ||
+      typeof value.recurrenceEndDate === 'string') &&
+    (value.parentTaskId === undefined ||
+      value.parentTaskId === null ||
+      typeof value.parentTaskId === 'string') &&
+    (value.occurrenceDate === undefined ||
+      value.occurrenceDate === null ||
+      typeof value.occurrenceDate === 'string') &&
+    (value.deletedAt === undefined ||
+      value.deletedAt === null ||
+      typeof value.deletedAt === 'string') &&
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number')
+  )
+}
+
+function isValidTaskSyncQueueItem(value: unknown): value is TaskSyncQueueItem {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.taskId === 'string' &&
+    (value.action === 'upsert' || value.action === 'delete') &&
+    typeof value.updatedAt === 'string'
   )
 }
 
@@ -224,5 +260,33 @@ export const agendaStorage = {
   },
   saveReminderQueue(queue: QueuedReminderOperation[]): void {
     writeCollection(STORAGE_KEYS.reminderQueue, queue)
+  },
+
+  loadTaskSyncQueue(): TaskSyncQueueItem[] {
+    return readCollection(STORAGE_KEYS.taskSyncQueue, isValidTaskSyncQueueItem)
+  },
+  saveTaskSyncQueue(queue: TaskSyncQueueItem[]): void {
+    writeCollection(STORAGE_KEYS.taskSyncQueue, queue)
+  },
+
+  loadCalendarZoom(fallback: number = 64): number {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEYS.calendarZoom)
+      if (!raw) return fallback
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed >= 36 && parsed <= 128) {
+        return Math.round(parsed)
+      }
+      return fallback
+    } catch {
+      return fallback
+    }
+  },
+  saveCalendarZoom(hourHeight: number): void {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.calendarZoom, String(Math.round(hourHeight)))
+    } catch {
+      // Ignorar errores de almacenamiento
+    }
   },
 }

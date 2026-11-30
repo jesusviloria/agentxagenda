@@ -51,14 +51,38 @@ function isValidTask(value: unknown): value is TaskItem {
   if (!isRecord(value)) return false
   const priorityValid =
     value.priority === 'alta' || value.priority === 'media' || value.priority === 'baja'
+  const recurrenceValid =
+    value.recurrenceRule === undefined ||
+    value.recurrenceRule === null ||
+    value.recurrenceRule === 'daily' ||
+    value.recurrenceRule === 'weekly' ||
+    value.recurrenceRule === 'monthly' ||
+    value.recurrenceRule === 'yearly'
   return (
     typeof value.id === 'string' &&
     typeof value.title === 'string' &&
     typeof value.completed === 'boolean' &&
     typeof value.createdAt === 'string' &&
     priorityValid &&
+    recurrenceValid &&
+    (value.description === undefined || typeof value.description === 'string') &&
     (value.dueDate === undefined || typeof value.dueDate === 'string') &&
     (value.dueTime === undefined || typeof value.dueTime === 'string') &&
+    (value.calendarId === undefined || typeof value.calendarId === 'string') &&
+    (value.completedAt === undefined || typeof value.completedAt === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.recurrenceEndDate === undefined ||
+      value.recurrenceEndDate === null ||
+      typeof value.recurrenceEndDate === 'string') &&
+    (value.parentTaskId === undefined ||
+      value.parentTaskId === null ||
+      typeof value.parentTaskId === 'string') &&
+    (value.occurrenceDate === undefined ||
+      value.occurrenceDate === null ||
+      typeof value.occurrenceDate === 'string') &&
+    (value.deletedAt === undefined ||
+      value.deletedAt === null ||
+      typeof value.deletedAt === 'string') &&
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number')

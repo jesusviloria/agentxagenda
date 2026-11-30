@@ -1,6 +1,7 @@
 import type {
   CalendarEventItem,
   QueuedReminderOperation,
+  TaskDisplayItem,
   TaskItem,
 } from '../types/agenda'
 import { formatTime12h } from '../utils/dateTime'
@@ -124,15 +125,21 @@ export function buildEventReminderOp(
 }
 
 export function buildTaskReminderOp(
-  task: TaskItem,
+  task: TaskItem | TaskDisplayItem,
   action: 'upsert' | 'cancel',
 ): QueuedReminderOperation {
-  const idempotencyKey = `task:${task.id}`
+  const isOccurrence = Boolean(task.parentTaskId && task.occurrenceDate)
+  const idempotencyKey = isOccurrence
+    ? `task:${task.parentTaskId}:${task.occurrenceDate}`
+    : `task:${task.id}`
   const hasDateAndTime = Boolean(task.dueDate && task.dueTime)
   const hasLead =
     task.reminderMinutesBefore !== undefined && task.reminderMinutesBefore !== null
+  const targetUrl = task.dueDate
+    ? `/?open=task&id=${encodeURIComponent(task.id)}&date=${encodeURIComponent(task.dueDate)}`
+    : `/?open=task&id=${encodeURIComponent(task.id)}`
 
-  if (action === 'cancel' || task.completed || !hasDateAndTime || !hasLead) {
+  if (action === 'cancel' || task.completed || task.deletedAt || !hasDateAndTime || !hasLead) {
     return {
       idempotencyKey,
       action: 'cancel',
@@ -140,7 +147,7 @@ export function buildTaskReminderOp(
       itemId: task.id,
       title: task.title,
       body: '',
-      targetUrl: `/?open=task&id=${encodeURIComponent(task.id)}`,
+      targetUrl,
       updatedAt: new Date().toISOString(),
       synced: false,
     }
@@ -160,22 +167,30 @@ export function buildTaskReminderOp(
     title: `Tarea: ${task.title}`,
     body: `Programada para las ${formatTime12h(task.dueTime!)}`,
     scheduledForIso: scheduledForIso ?? undefined,
-    targetUrl: `/?open=task&id=${encodeURIComponent(task.id)}`,
+    targetUrl,
     updatedAt: new Date().toISOString(),
     synced: false,
   }
 }
 
-export function enqueueReminderOperation(op: QueuedReminderOperation): QueuedReminderOperation[] {
-  const current = agendaStorage.loadReminderQueue()
-  const filtered = current.filter((item) => item.idempotencyKey !== op.idempotencyKey)
+export function enqueueReminderOperations(
+  ops: QueuedReminderOperation[],
+): QueuedReminderOperation[] {
+  if (ops.length === 0) return agendaStorage.loadReminderQueue()
 
-  // Si nunca hubo recordatorio y es cancelación sin registro previo, evitar ruido innecesario
-  const existedBefore = current.some((item) => item.idempotencyKey === op.idempotencyKey)
-  const next = op.action === 'cancel' && !existedBefore ? filtered : [op, ...filtered]
+  let next = agendaStorage.loadReminderQueue()
+  for (const op of ops) {
+    const existedBefore = next.some((item) => item.idempotencyKey === op.idempotencyKey)
+    const filtered = next.filter((item) => item.idempotencyKey !== op.idempotencyKey)
+    next = op.action === 'cancel' && !existedBefore ? filtered : [op, ...filtered]
+  }
 
   agendaStorage.saveReminderQueue(next)
   return next
+}
+
+export function enqueueReminderOperation(op: QueuedReminderOperation): QueuedReminderOperation[] {
+  return enqueueReminderOperations([op])
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {

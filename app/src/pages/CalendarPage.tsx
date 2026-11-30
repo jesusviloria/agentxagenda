@@ -1,52 +1,141 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, TouchEvent as ReactTouchEvent } from 'react'
 import { EventTimeline } from '../components/calendar/EventTimeline'
+import { CalendarMonthView, CalendarYearView } from '../components/calendar/MonthYearViews'
+import { MultiDayTimeline } from '../components/calendar/MultiDayTimeline'
 import { PageHeader } from '../components/ui/PageHeader'
 import { DEFAULT_CALENDAR_ID } from '../data/calendars'
 import { PAGE_META } from '../data/mockData'
+import { agendaStorage } from '../services/storage'
 import type {
   CalendarCategory,
   CalendarEventInput,
   CalendarEventItem,
+  CalendarViewMode,
+  TaskDisplayItem,
+  TaskItem,
 } from '../types/agenda'
 import type { BogotaNow } from '../utils/dateTime'
 import {
   addDays,
+  addMonthsClamped,
+  addYearsClamped,
+  buildDateKey,
   formatFullDateEs,
   formatMonthYearEs,
+  formatShortDueDate,
+  getRangeDates,
   getWeekDates,
+  parseDateKey,
 } from '../utils/dateTime'
+import { expandTasksForRange } from '../utils/recurrence'
 
 interface CalendarPageProps {
   events: CalendarEventItem[]
+  tasks: TaskItem[]
   calendars: CalendarCategory[]
   calendarColorMap: Record<string, string>
   now: BogotaNow
   selectedDate: string
   onSelectDate: (dateKey: string) => void
   onCreateEvent: (dateKey: string, suggestedHour?: number) => void
+  onCreateTaskOnDate: (dateKey: string) => void
   onEditEvent: (event: CalendarEventItem) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
+  onOpenTaskDetail: (task: TaskDisplayItem) => void
+  onToggleTask: (task: TaskDisplayItem) => void
   onOpenCalendarManager: () => void
 }
 
-const HOUR_HEIGHT = 64
+const VIEW_MODES: Array<{ value: CalendarViewMode; label: string }> = [
+  { value: 'day', label: 'Día' },
+  { value: '3days', label: '3 días' },
+  { value: 'week', label: 'Semana' },
+  { value: 'month', label: 'Mes' },
+  { value: 'year', label: 'Año' },
+]
+
+const MIN_HOUR_HEIGHT = 36
+const MAX_HOUR_HEIGHT = 128
+const DEFAULT_HOUR_HEIGHT = 64
+const ZOOM_STEP = 12
+
+function clampZoom(value: number): number {
+  return Math.max(MIN_HOUR_HEIGHT, Math.min(MAX_HOUR_HEIGHT, Math.round(value)))
+}
+
+function getTouchDistance(touches: ReactTouchEvent<HTMLDivElement>['touches']): number {
+  const dx = touches[0].clientX - touches[1].clientX
+  const dy = touches[0].clientY - touches[1].clientY
+  return Math.hypot(dx, dy)
+}
 
 export function CalendarPage({
   events,
+  tasks,
   calendars,
   calendarColorMap,
   now,
   selectedDate,
   onSelectDate,
   onCreateEvent,
+  onCreateTaskOnDate,
   onEditEvent,
   onUpdateEvent,
+  onOpenTaskDetail,
+  onToggleTask,
   onOpenCalendarManager,
 }: CalendarPageProps) {
   const meta = PAGE_META.calendar
-  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const [viewMode, setViewMode] = useState<CalendarViewMode>('day')
+  const [hourHeight, setHourHeight] = useState<number>(() =>
+    agendaStorage.loadCalendarZoom(DEFAULT_HOUR_HEIGHT),
+  )
+
+  const timelineWrapperRef = useRef<HTMLDivElement | null>(null)
+  const pinchRef = useRef<{
+    initialDist: number
+    initialHeight: number
+    anchorMinutes: number
+    anchorViewportY: number
+  } | null>(null)
 
   const weekDays = useMemo(() => getWeekDates(selectedDate), [selectedDate])
+  const threeDays = useMemo(() => getRangeDates(selectedDate, 3), [selectedDate])
+
+  // Calcular ventana exacta de fechas para expandir recurrencias sin generar cientos de filas
+  const { rangeStart, rangeEnd } = useMemo(() => {
+    const { year, month } = parseDateKey(selectedDate)
+    if (viewMode === 'year') {
+      return {
+        rangeStart: buildDateKey(year, 1, 1),
+        rangeEnd: buildDateKey(year, 12, 31),
+      }
+    }
+    if (viewMode === 'month') {
+      return {
+        rangeStart: addDays(buildDateKey(year, month, 1), -7),
+        rangeEnd: addDays(buildDateKey(year, month, 28), 14),
+      }
+    }
+    if (viewMode === 'week') {
+      return {
+        rangeStart: weekDays[0].dateKey,
+        rangeEnd: weekDays[6].dateKey,
+      }
+    }
+    if (viewMode === '3days') {
+      return {
+        rangeStart: threeDays[0].dateKey,
+        rangeEnd: threeDays[2].dateKey,
+      }
+    }
+    // Vista Día: expandir toda la semana visible para los puntos indicadores de la tira semanal
+    return {
+      rangeStart: weekDays[0].dateKey,
+      rangeEnd: weekDays[6].dateKey,
+    }
+  }, [selectedDate, viewMode, weekDays, threeDays])
 
   const visibleCalendarIds = useMemo(() => {
     const set = new Set<string>()
@@ -64,56 +153,162 @@ export function CalendarPage({
     [events, visibleCalendarIds],
   )
 
-  const datesWithEvents = useMemo(() => {
+  const visibleTasksInRange = useMemo(() => {
+    const expanded = expandTasksForRange(tasks, rangeStart, rangeEnd)
+    return expanded.filter((task) => {
+      if (!task.dueDate) return false
+      if (!task.calendarId) return true
+      return visibleCalendarIds.has(task.calendarId)
+    })
+  }, [tasks, rangeStart, rangeEnd, visibleCalendarIds])
+
+  const datesWithActivity = useMemo(() => {
     const set = new Set<string>()
-    for (const event of visibleEvents) {
-      set.add(event.date)
+    for (const event of visibleEvents) set.add(event.date)
+    for (const task of visibleTasksInRange) {
+      if (task.dueDate) set.add(task.dueDate)
     }
     return set
-  }, [visibleEvents])
+  }, [visibleEvents, visibleTasksInRange])
 
   const dayEvents = useMemo(
     () => visibleEvents.filter((event) => event.date === selectedDate),
     [visibleEvents, selectedDate],
   )
 
+  const dayTasks = useMemo(
+    () => visibleTasksInRange.filter((task) => task.dueDate === selectedDate),
+    [visibleTasksInRange, selectedDate],
+  )
+
+  const dayAllDayTasks = useMemo(() => dayTasks.filter((t) => !t.dueTime), [dayTasks])
+  const dayTimedTasks = useMemo(() => dayTasks.filter((t) => Boolean(t.dueTime)), [dayTasks])
+
   const isViewingToday = selectedDate === now.dateKey
   const visibleCalendarsCount = visibleCalendarIds.size
+  const isTimelineView = viewMode === 'day' || viewMode === '3days' || viewMode === 'week'
 
-  const scrollToReferenceHour = (dateKey: string) => {
-    const container = scrollRef.current
-    if (!container) return
+  const updateZoom = (nextHeight: number) => {
+    const clamped = clampZoom(nextHeight)
+    setHourHeight(clamped)
+    agendaStorage.saveCalendarZoom(clamped)
+  }
 
-    if (dateKey === now.dateKey) {
-      const targetHour = Math.max(0, now.hours - 1)
-      container.scrollTop = targetHour * HOUR_HEIGHT
+  // Auto-desplazamiento en el ÚNICO scroll principal de la página al cambiar a vista horaria
+  useEffect(() => {
+    if (!isTimelineView) return
+    const wrapper = timelineWrapperRef.current
+    if (!wrapper) return
+
+    const timer = window.setTimeout(() => {
+      const targetHour =
+        selectedDate === now.dateKey
+          ? Math.max(0, now.hours - 1)
+          : (() => {
+              const firstEvt = dayEvents
+                .slice()
+                .sort((a, b) => a.startTime.localeCompare(b.startTime))[0]
+              if (firstEvt) return Math.max(0, Number(firstEvt.startTime.split(':')[0] ?? 7) - 1)
+              return 7
+            })()
+
+      const wrapperTopDoc = wrapper.getBoundingClientRect().top + window.scrollY
+      const targetScrollY = Math.max(0, wrapperTopDoc + targetHour * hourHeight - 90)
+      window.scrollTo({ top: targetScrollY, behavior: 'auto' })
+    }, 30)
+
+    return () => window.clearTimeout(timer)
+    // Solo al cambiar vista o fecha seleccionada (no al hacer zoom)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, selectedDate])
+
+  // Pinch-to-zoom con dos dedos (deja 1 dedo libre para el scroll vertical nativo)
+  const handleTouchStart = (event: ReactTouchEvent<HTMLDivElement>) => {
+    if (!isTimelineView || event.touches.length !== 2) return
+    const wrapper = timelineWrapperRef.current
+    if (!wrapper) return
+
+    const dist = getTouchDistance(event.touches)
+    if (dist <= 0) return
+
+    const centerY = (event.touches[0].clientY + event.touches[1].clientY) / 2
+    const rect = wrapper.getBoundingClientRect()
+    const offsetInTimeline = Math.max(0, centerY - rect.top)
+    const anchorMinutes = (offsetInTimeline / hourHeight) * 60
+
+    pinchRef.current = {
+      initialDist: dist,
+      initialHeight: hourHeight,
+      anchorMinutes,
+      anchorViewportY: centerY,
+    }
+  }
+
+  const handleTouchMove = (event: ReactTouchEvent<HTMLDivElement>) => {
+    const pinch = pinchRef.current
+    if (!pinch || event.touches.length !== 2) return
+    const wrapper = timelineWrapperRef.current
+    if (!wrapper) return
+
+    const dist = getTouchDistance(event.touches)
+    if (dist <= 0) return
+
+    const ratio = dist / pinch.initialDist
+    const nextHeight = clampZoom(pinch.initialHeight * ratio)
+    if (nextHeight === hourHeight) return
+
+    const wrapperTopDoc = wrapper.getBoundingClientRect().top + window.scrollY
+    const newAnchorOffset = (pinch.anchorMinutes / 60) * nextHeight
+    const desiredScrollY = Math.max(0, wrapperTopDoc + newAnchorOffset - pinch.anchorViewportY)
+
+    setHourHeight(nextHeight)
+    window.scrollTo({ top: desiredScrollY, behavior: 'auto' })
+  }
+
+  const handleTouchEnd = () => {
+    if (pinchRef.current) {
+      agendaStorage.saveCalendarZoom(hourHeight)
+      pinchRef.current = null
+    }
+  }
+
+  const handleNavigateStep = (direction: -1 | 1, large: boolean = false) => {
+    if (viewMode === 'year') {
+      onSelectDate(addYearsClamped(selectedDate, direction))
       return
     }
-
-    const firstEvent = visibleEvents
-      .filter((event) => event.date === dateKey)
-      .sort((a, b) => a.startTime.localeCompare(b.startTime))[0]
-
-    if (firstEvent) {
-      const startHour = Number(firstEvent.startTime.split(':')[0] ?? 7)
-      container.scrollTop = Math.max(0, startHour - 1) * HOUR_HEIGHT
-    } else {
-      container.scrollTop = 7 * HOUR_HEIGHT
+    if (viewMode === 'month') {
+      onSelectDate(
+        large
+          ? addYearsClamped(selectedDate, direction)
+          : addMonthsClamped(selectedDate, direction),
+      )
+      return
     }
+    if (viewMode === 'week') {
+      onSelectDate(addDays(selectedDate, direction * (large ? 28 : 7)))
+      return
+    }
+    if (viewMode === '3days') {
+      onSelectDate(addDays(selectedDate, direction * (large ? 7 : 3)))
+      return
+    }
+    onSelectDate(addDays(selectedDate, direction * (large ? 7 : 1)))
   }
-
-  useEffect(() => {
-    scrollToReferenceHour(selectedDate)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDate])
 
   const handleGoToday = () => {
-    if (selectedDate === now.dateKey) {
-      scrollToReferenceHour(now.dateKey)
-    } else {
-      onSelectDate(now.dateKey)
-    }
+    onSelectDate(now.dateKey)
   }
+
+  const zoomPercent = Math.round((hourHeight / DEFAULT_HOUR_HEIGHT) * 100)
+  const { year } = parseDateKey(selectedDate)
+
+  const headingTitle =
+    viewMode === 'year'
+      ? `${year}`
+      : viewMode === '3days'
+        ? `${formatShortDueDate(threeDays[0].dateKey, now.dateKey)} – ${formatShortDueDate(threeDays[2].dateKey, now.dateKey)}`
+        : formatMonthYearEs(selectedDate)
 
   return (
     <>
@@ -124,29 +319,27 @@ export function CalendarPage({
         onAction={() => onCreateEvent(selectedDate)}
       />
 
-      <section className="card cal-shell" aria-label="Calendario diario">
+      <section className="card cal-shell cal-shell--single-scroll" aria-label="Calendario">
         <div className="cal-header">
           <div className="cal-toolbar">
             <div className="cal-month-group">
-              <h2 className="cal-month">{formatMonthYearEs(selectedDate)}</h2>
+              <h2 className="cal-month">{headingTitle}</h2>
             </div>
 
             <div className="cal-nav-group">
               <button
                 type="button"
                 className="iconbtn"
-                aria-label="Semana anterior"
-                title="Semana anterior"
-                onClick={() => onSelectDate(addDays(selectedDate, -7))}
+                aria-label="Retroceder período amplio"
+                onClick={() => handleNavigateStep(-1, true)}
               >
                 «
               </button>
               <button
                 type="button"
                 className="iconbtn"
-                aria-label="Día anterior"
-                title="Día anterior"
-                onClick={() => onSelectDate(addDays(selectedDate, -1))}
+                aria-label="Anterior"
+                onClick={() => handleNavigateStep(-1, false)}
               >
                 ‹
               </button>
@@ -160,54 +353,70 @@ export function CalendarPage({
               <button
                 type="button"
                 className="iconbtn"
-                aria-label="Día siguiente"
-                title="Día siguiente"
-                onClick={() => onSelectDate(addDays(selectedDate, 1))}
+                aria-label="Siguiente"
+                onClick={() => handleNavigateStep(1, false)}
               >
                 ›
               </button>
               <button
                 type="button"
                 className="iconbtn"
-                aria-label="Semana siguiente"
-                title="Semana siguiente"
-                onClick={() => onSelectDate(addDays(selectedDate, 7))}
+                aria-label="Avanzar período amplio"
+                onClick={() => handleNavigateStep(1, true)}
               >
                 »
               </button>
             </div>
           </div>
 
-          <div className="cal-week" role="group" aria-label="Días de la semana">
-            {weekDays.map((day) => {
-              const isSelected = day.dateKey === selectedDate
-              const isToday = day.dateKey === now.dateKey
-              const hasEvents = datesWithEvents.has(day.dateKey)
-
-              return (
+          <div className="cal-controls-row">
+            <div className="tabs cal-view-tabs" role="tablist" aria-label="Vista del calendario">
+              {VIEW_MODES.map((mode) => (
                 <button
-                  key={day.dateKey}
+                  key={mode.value}
                   type="button"
-                  className={`cal-day${isSelected ? ' selected' : ''}${isToday ? ' is-today' : ''}`}
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectDate(day.dateKey)}
+                  role="tab"
+                  aria-selected={viewMode === mode.value}
+                  className={viewMode === mode.value ? 'active' : undefined}
+                  onClick={() => setViewMode(mode.value)}
                 >
-                  <span>{day.shortLetter}</span>
-                  <span className="cal-day-num">{day.dayNumber}</span>
-                  <span className={`cal-day-dot${hasEvents ? ' has-events' : ''}`} />
+                  {mode.label}
                 </button>
-              )
-            })}
-          </div>
+              ))}
+            </div>
 
-          <div className="cal-date-banner">
-            <span className="cal-date-text">{formatFullDateEs(selectedDate)}</span>
-            <div className="cal-banner-right">
-              <span className="cal-day-count">
-                {dayEvents.length === 0
-                  ? 'Sin eventos'
-                  : `${dayEvents.length} ${dayEvents.length === 1 ? 'evento' : 'eventos'}`}
-              </span>
+            <div className="cal-controls-right">
+              {isTimelineView && (
+                <div className="cal-zoom-controls" role="group" aria-label="Escala del calendario">
+                  <button
+                    type="button"
+                    className="cal-zoom-btn"
+                    aria-label="Alejar escala del calendario"
+                    disabled={hourHeight <= MIN_HOUR_HEIGHT}
+                    onClick={() => updateZoom(hourHeight - ZOOM_STEP)}
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    className="cal-zoom-reset"
+                    title="Restablecer escala al 100%"
+                    onClick={() => updateZoom(DEFAULT_HOUR_HEIGHT)}
+                  >
+                    {zoomPercent}%
+                  </button>
+                  <button
+                    type="button"
+                    className="cal-zoom-btn"
+                    aria-label="Acercar escala del calendario"
+                    disabled={hourHeight >= MAX_HOUR_HEIGHT}
+                    onClick={() => updateZoom(hourHeight + ZOOM_STEP)}
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 className="cal-manage-trigger"
@@ -226,23 +435,181 @@ export function CalendarPage({
               </button>
             </div>
           </div>
+
+          {viewMode === 'day' && (
+            <>
+              <div className="cal-week" role="group" aria-label="Días de la semana">
+                {weekDays.map((day) => {
+                  const isSelected = day.dateKey === selectedDate
+                  const isToday = day.dateKey === now.dateKey
+                  const hasItems = datesWithActivity.has(day.dateKey)
+
+                  return (
+                    <button
+                      key={day.dateKey}
+                      type="button"
+                      className={`cal-day${isSelected ? ' selected' : ''}${isToday ? ' is-today' : ''}`}
+                      aria-pressed={isSelected}
+                      onClick={() => onSelectDate(day.dateKey)}
+                    >
+                      <span>{day.shortLetter}</span>
+                      <span className="cal-day-num">{day.dayNumber}</span>
+                      <span className={`cal-day-dot${hasItems ? ' has-events' : ''}`} />
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="cal-date-banner">
+                <span className="cal-date-text">{formatFullDateEs(selectedDate)}</span>
+                <div className="cal-banner-right">
+                  <span className="cal-day-count">
+                    {dayEvents.length} {dayEvents.length === 1 ? 'evento' : 'eventos'} ·{' '}
+                    {dayTasks.length} {dayTasks.length === 1 ? 'tarea' : 'tareas'}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary cal-add-task-btn"
+                    onClick={() => onCreateTaskOnDate(selectedDate)}
+                  >
+                    ＋ Tarea
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="cal-timeline-scroll" ref={scrollRef}>
-          <EventTimeline
-            events={dayEvents}
-            calendarColorMap={calendarColorMap}
-            baseDate={selectedDate}
-            windowStartMinutes={0}
-            windowEndMinutes={1440}
-            hourHeight={HOUR_HEIGHT}
+        {viewMode === 'day' && dayAllDayTasks.length > 0 && (
+          <div className="cal-allday-strip" aria-label="Tareas de todo el día">
+            <span className="cal-allday-strip-label">Todo el día</span>
+            <div className="cal-allday-strip-list">
+              {dayAllDayTasks.map((task) => {
+                const color =
+                  calendarColorMap[task.calendarId ?? 'cal_tasks'] ??
+                  calendarColorMap[DEFAULT_CALENDAR_ID] ??
+                  '#EAB308'
+                return (
+                  <div
+                    key={task.id}
+                    className={`cal-allday-chip${task.completed ? ' is-done' : ''}`}
+                    style={{ '--event-color': color } as CSSProperties}
+                    onClick={() => onOpenTaskDetail(task)}
+                  >
+                    <button
+                      type="button"
+                      className={`cal-task-check${task.completed ? ' done' : ''}`}
+                      aria-pressed={task.completed}
+                      aria-label={`Marcar tarea: ${task.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleTask(task)
+                      }}
+                    >
+                      {task.completed ? '✓' : ''}
+                    </button>
+                    <span className={task.completed ? 'done' : undefined}>
+                      {task.title}
+                      {task.effectiveRecurrenceRule ? ' · ↻' : ''}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {viewMode === 'day' && (
+          <div
+            className="cal-timeline-flow"
+            ref={timelineWrapperRef}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+          >
+            <EventTimeline
+              events={dayEvents}
+              timedTasks={dayTimedTasks}
+              calendarColorMap={calendarColorMap}
+              baseDate={selectedDate}
+              windowStartMinutes={0}
+              windowEndMinutes={1440}
+              hourHeight={hourHeight}
+              now={now}
+              showNowLine={isViewingToday}
+              onCreateEventAt={onCreateEvent}
+              onEditEvent={onEditEvent}
+              onUpdateEvent={onUpdateEvent}
+              onOpenTask={onOpenTaskDetail}
+              onToggleTask={onToggleTask}
+            />
+          </div>
+        )}
+
+        {(viewMode === '3days' || viewMode === 'week') && (
+          <div
+            className="cal-timeline-flow"
+            ref={timelineWrapperRef}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+          >
+            <MultiDayTimeline
+              days={viewMode === '3days' ? threeDays : weekDays}
+              events={visibleEvents}
+              tasks={visibleTasksInRange}
+              calendarColorMap={calendarColorMap}
+              hourHeight={hourHeight}
+              now={now}
+              selectedDate={selectedDate}
+              onSelectDate={(dateKey) => {
+                onSelectDate(dateKey)
+                setViewMode('day')
+              }}
+              onCreateEventAt={onCreateEvent}
+              onEditEvent={onEditEvent}
+              onOpenTask={onOpenTaskDetail}
+              onToggleTask={onToggleTask}
+            />
+          </div>
+        )}
+
+        {viewMode === 'month' && (
+          <CalendarMonthView
+            selectedDate={selectedDate}
             now={now}
-            showNowLine={isViewingToday}
-            onCreateEventAt={onCreateEvent}
+            events={visibleEvents}
+            tasks={visibleTasksInRange}
+            calendarColorMap={calendarColorMap}
+            onSelectDate={onSelectDate}
+            onOpenDayView={(dateKey) => {
+              onSelectDate(dateKey)
+              setViewMode('day')
+            }}
+            onCreateEvent={onCreateEvent}
+            onCreateTask={onCreateTaskOnDate}
             onEditEvent={onEditEvent}
-            onUpdateEvent={onUpdateEvent}
+            onOpenTask={onOpenTaskDetail}
+            onToggleTask={onToggleTask}
           />
-        </div>
+        )}
+
+        {viewMode === 'year' && (
+          <CalendarYearView
+            selectedDate={selectedDate}
+            now={now}
+            events={visibleEvents}
+            tasks={visibleTasksInRange}
+            onSelectMonth={(dateKey) => {
+              onSelectDate(dateKey)
+              setViewMode('month')
+            }}
+            onSelectDay={(dateKey) => {
+              onSelectDate(dateKey)
+              setViewMode('day')
+            }}
+          />
+        )}
       </section>
     </>
   )

@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
 import { DEFAULT_CALENDAR_ID } from '../../data/calendars'
-import type { CalendarEventInput, CalendarEventItem } from '../../types/agenda'
+import type {
+  CalendarEventInput,
+  CalendarEventItem,
+  TaskDisplayItem,
+} from '../../types/agenda'
 import type { BogotaNow } from '../../utils/dateTime'
 import {
   addDays,
@@ -30,20 +34,38 @@ interface ActiveDragState {
   readyToDrag: boolean
 }
 
-interface PositionedWindowEvent {
-  event: CalendarEventItem
-  realStartRel: number
-  realEndRel: number
-  visibleStartRel: number
-  visibleEndRel: number
-  clippedTop: boolean
-  clippedBottom: boolean
+type TimelineEntry =
+  | {
+      kind: 'event'
+      id: string
+      event: CalendarEventItem
+      realStartRel: number
+      realEndRel: number
+      visibleStartRel: number
+      visibleEndRel: number
+      clippedTop: boolean
+      clippedBottom: boolean
+    }
+  | {
+      kind: 'task'
+      id: string
+      task: TaskDisplayItem
+      realStartRel: number
+      realEndRel: number
+      visibleStartRel: number
+      visibleEndRel: number
+      clippedTop: boolean
+      clippedBottom: boolean
+    }
+
+type PositionedEntry = TimelineEntry & {
   column: number
   totalColumns: number
 }
 
 interface EventTimelineProps {
   events: CalendarEventItem[]
+  timedTasks?: TaskDisplayItem[]
   calendarColorMap: Record<string, string>
   baseDate: string
   windowStartMinutes: number
@@ -55,10 +77,13 @@ interface EventTimelineProps {
   onCreateEventAt: (dateKey: string, suggestedHour: number) => void
   onEditEvent: (event: CalendarEventItem) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
+  onOpenTask?: (task: TaskDisplayItem) => void
+  onToggleTask?: (task: TaskDisplayItem) => void
 }
 
 const SNAP_MINUTES = 15
 const MIN_DURATION_MINUTES = 15
+const TASK_SLOT_DURATION_MINUTES = 30
 const MAX_DAY_MINUTES = 23 * 60 + 59
 const DRAG_THRESHOLD_PX = 5
 const TOUCH_HOLD_MS = 200
@@ -67,22 +92,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-function layoutWindowEvents(
-  items: Array<{
-    event: CalendarEventItem
-    realStartRel: number
-    realEndRel: number
-    visibleStartRel: number
-    visibleEndRel: number
-    clippedTop: boolean
-    clippedBottom: boolean
-  }>,
-): PositionedWindowEvent[] {
+function layoutWindowEntries(items: TimelineEntry[]): PositionedEntry[] {
   const sorted = [...items].sort(
     (a, b) => a.visibleStartRel - b.visibleStartRel || b.visibleEndRel - a.visibleEndRel,
   )
 
-  const clusters: Array<typeof sorted> = []
+  const clusters: Array<TimelineEntry[]> = []
   for (const item of sorted) {
     const currentCluster = clusters[clusters.length - 1]
     if (!currentCluster) {
@@ -97,7 +112,7 @@ function layoutWindowEvents(
     }
   }
 
-  const result: PositionedWindowEvent[] = []
+  const result: PositionedEntry[] = []
   for (const cluster of clusters) {
     const columnEnds: number[] = []
     const assigned = cluster.map((item) => {
@@ -122,6 +137,7 @@ function layoutWindowEvents(
 
 export function EventTimeline({
   events,
+  timedTasks = [],
   calendarColorMap,
   baseDate,
   windowStartMinutes,
@@ -133,6 +149,8 @@ export function EventTimeline({
   onCreateEventAt,
   onEditEvent,
   onUpdateEvent,
+  onOpenTask,
+  onToggleTask,
 }: EventTimelineProps) {
   const [dragState, setDragState] = useState<ActiveDragState | null>(null)
   const dragRef = useRef<ActiveDragState | null>(null)
@@ -153,7 +171,6 @@ export function EventTimeline({
     return () => clearHoldTimer()
   }, [])
 
-  // Permitir cancelar un arrastre activo con Escape
   useEffect(() => {
     if (!dragState?.isDragging) return
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -167,7 +184,6 @@ export function EventTimeline({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [dragState?.isDragging])
 
-  // Marcas horarias dentro de la ventana [windowStartMinutes, windowEndMinutes]
   const hourLines = useMemo(() => {
     const firstFullHour = Math.ceil(windowStartMinutes / 60)
     const lastFullHour = Math.floor(windowEndMinutes / 60)
@@ -186,8 +202,8 @@ export function EventTimeline({
     return lines
   }, [windowStartMinutes, windowEndMinutes, hourHeight])
 
-  // Divisiones de media hora dentro de la ventana
   const halfHourLines = useMemo(() => {
+    if (hourHeight < 44) return []
     const firstHalf = Math.floor(windowStartMinutes / 60) * 60 + 30
     const lines: Array<{ minute: number; topPx: number }> = []
     for (let minute = firstHalf; minute < windowEndMinutes; minute += 60) {
@@ -200,17 +216,8 @@ export function EventTimeline({
     return lines
   }, [windowStartMinutes, windowEndMinutes, hourHeight])
 
-  // Eventos posicionados dentro de la ventana, reflejando vista previa en vivo si uno se arrastra
-  const positionedEvents = useMemo(() => {
-    const windowItems: Array<{
-      event: CalendarEventItem
-      realStartRel: number
-      realEndRel: number
-      visibleStartRel: number
-      visibleEndRel: number
-      clippedTop: boolean
-      clippedBottom: boolean
-    }> = []
+  const positionedEntries = useMemo(() => {
+    const entries: TimelineEntry[] = []
 
     for (const event of events) {
       const dayDelta = diffDays(baseDate, event.date)
@@ -227,22 +234,46 @@ export function EventTimeline({
 
       if (realEndRel <= windowStartMinutes || realStartRel >= windowEndMinutes) continue
 
-      const visibleStartRel = Math.max(realStartRel, windowStartMinutes)
-      const visibleEndRel = Math.min(realEndRel, windowEndMinutes)
-
-      windowItems.push({
+      entries.push({
+        kind: 'event',
+        id: event.id,
         event,
         realStartRel,
         realEndRel,
-        visibleStartRel,
-        visibleEndRel,
+        visibleStartRel: Math.max(realStartRel, windowStartMinutes),
+        visibleEndRel: Math.min(realEndRel, windowEndMinutes),
         clippedTop: realStartRel < windowStartMinutes,
         clippedBottom: realEndRel > windowEndMinutes,
       })
     }
 
-    return layoutWindowEvents(windowItems)
-  }, [events, baseDate, windowStartMinutes, windowEndMinutes, dragState])
+    for (const task of timedTasks) {
+      if (!task.dueDate || !task.dueTime) continue
+      const dayDelta = diffDays(baseDate, task.dueDate)
+      if (dayDelta < -1 || dayDelta > 1) continue
+
+      const taskStart = timeToMinutes(task.dueTime)
+      const taskEnd = Math.min(MAX_DAY_MINUTES, taskStart + TASK_SLOT_DURATION_MINUTES)
+      const realStartRel = dayDelta * 1440 + taskStart
+      const realEndRel = dayDelta * 1440 + taskEnd
+
+      if (realEndRel <= windowStartMinutes || realStartRel >= windowEndMinutes) continue
+
+      entries.push({
+        kind: 'task',
+        id: `tl-task:${task.id}`,
+        task,
+        realStartRel,
+        realEndRel,
+        visibleStartRel: Math.max(realStartRel, windowStartMinutes),
+        visibleEndRel: Math.min(realEndRel, windowEndMinutes),
+        clippedTop: realStartRel < windowStartMinutes,
+        clippedBottom: realEndRel > windowEndMinutes,
+      })
+    }
+
+    return layoutWindowEntries(entries)
+  }, [events, timedTasks, baseDate, windowStartMinutes, windowEndMinutes, dragState])
 
   const nowRelativeMinutes = diffDays(baseDate, now.dateKey) * 1440 + now.totalMinutes
   const isNowInsideWindow =
@@ -277,13 +308,8 @@ export function EventTimeline({
       return { nextStart: state.origStart, nextEnd }
     }
 
-    // resize-top: cambiar hora de inicio conservando hora de finalización
     const targetStart = snapToInterval(state.origStart + snappedDelta, SNAP_MINUTES)
-    const nextStart = clamp(
-      targetStart,
-      0,
-      state.origEnd - MIN_DURATION_MINUTES,
-    )
+    const nextStart = clamp(targetStart, 0, state.origEnd - MIN_DURATION_MINUTES)
     return { nextStart, nextEnd: state.origEnd }
   }
 
@@ -346,8 +372,6 @@ export function EventTimeline({
 
     const movedPx = Math.abs(pointerEvent.clientY - current.startClientY)
 
-    // Si en móvil el usuario desliza rápido sobre el cuerpo del evento antes del hold,
-    // cancelamos el gesto para dejar que el navegador haga scroll vertical normalmente.
     if (!current.readyToDrag) {
       if (movedPx > 8) {
         clearHoldTimer()
@@ -457,7 +481,7 @@ export function EventTimeline({
       <div
         className="cal-grid-col"
         role="region"
-        aria-label="Línea de tiempo de eventos"
+        aria-label="Línea de tiempo de eventos y tareas"
         onClick={handleGridClick}
       >
         {hourLines.map((line) => (
@@ -487,50 +511,33 @@ export function EventTimeline({
         )}
 
         <div className="cal-events-layer">
-          {positionedEvents.map(
-            ({
-              event,
-              visibleStartRel,
-              visibleEndRel,
-              clippedTop,
-              clippedBottom,
-              column,
-              totalColumns,
-            }) => {
-              const isDraggingThis = Boolean(
-                dragState?.isDragging && dragState.event.id === event.id,
-              )
-              const displayStart = isDraggingThis
-                ? formatMinutes12h(dragState!.previewStart)
-                : formatTime12h(event.startTime)
-              const displayEnd = isDraggingThis
-                ? formatMinutes12h(dragState!.previewEnd)
-                : formatTime12h(event.endTime)
+          {positionedEntries.map((entry) => {
+            const topPx = ((entry.visibleStartRel - windowStartMinutes) / 60) * hourHeight
+            const rawHeightPx = ((entry.visibleEndRel - entry.visibleStartRel) / 60) * hourHeight
+            const minBlockPx = hourHeight < 46 ? 22 : 30
+            const maxAllowedHeight = Math.max(minBlockPx, totalHeightPx - topPx)
+            const heightPx = Math.min(Math.max(rawHeightPx - 2, minBlockPx), maxAllowedHeight)
+            const isCompactBlock = heightPx < 46
+            const widthPct = 100 / entry.totalColumns
+            const leftPct = (entry.column / entry.totalColumns) * 100
 
-              const topPx = ((visibleStartRel - windowStartMinutes) / 60) * hourHeight
-              const rawHeightPx = ((visibleEndRel - visibleStartRel) / 60) * hourHeight
-              const maxAllowedHeight = Math.max(24, totalHeightPx - topPx)
-              const heightPx = Math.min(Math.max(rawHeightPx - 2, 32), maxAllowedHeight)
-              const isCompactBlock = heightPx < 48
-              const showNotes = Boolean(event.notes) && heightPx >= 72
-              const widthPct = 100 / totalColumns
-              const leftPct = (column / totalColumns) * 100
-              const eventColor =
-                calendarColorMap[event.calendarId ?? DEFAULT_CALENDAR_ID] ?? '#7D987C'
+            if (entry.kind === 'task') {
+              const { task } = entry
+              const taskColor =
+                calendarColorMap[task.calendarId ?? 'cal_tasks'] ??
+                calendarColorMap[DEFAULT_CALENDAR_ID] ??
+                '#EAB308'
+              const isRecurring = Boolean(task.effectiveRecurrenceRule || task.recurrenceRule)
 
               return (
                 <div
-                  key={event.id}
+                  key={entry.id}
                   data-event-block="true"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`${event.title}, ${displayStart} a ${displayEnd}. Toca para editar o arrastra para ajustar.`}
                   className={[
                     'cal-event-block',
+                    'cal-task-block',
                     isCompactBlock ? 'cal-event-block--compact' : '',
-                    clippedTop ? 'cal-event-block--clipped-top' : '',
-                    clippedBottom ? 'cal-event-block--clipped-bottom' : '',
-                    isDraggingThis ? 'cal-event-block--dragging' : '',
+                    task.completed ? 'cal-task-block--done' : '',
                   ]
                     .filter(Boolean)
                     .join(' ')}
@@ -540,66 +547,138 @@ export function EventTimeline({
                       height: `${heightPx}px`,
                       left: `calc(${leftPct}% + 2px)`,
                       width: `calc(${widthPct}% - 4px)`,
-                      '--event-color': eventColor,
+                      '--event-color': taskColor,
                     } as CSSProperties
                   }
-                  onPointerDown={(e) => startGesture(e, event, 'move')}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={(e) => finishGesture(e, false)}
-                  onPointerCancel={(e) => finishGesture(e, true)}
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (suppressClickRef.current) return
-                    onEditEvent(event)
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      onEditEvent(event)
-                    }
+                    onOpenTask?.(task)
                   }}
                 >
-                  {!clippedTop && (
-                    <div
-                      className="cal-resize-handle cal-resize-handle--top"
-                      aria-label={`Ajustar hora de inicio de ${event.title}`}
-                      onPointerDown={(e) => startGesture(e, event, 'resize-top')}
-                      onPointerMove={handlePointerMove}
-                      onPointerUp={(e) => finishGesture(e, false)}
-                      onPointerCancel={(e) => finishGesture(e, true)}
+                  <div className="cal-task-block-row">
+                    <button
+                      type="button"
+                      className={`cal-task-check${task.completed ? ' done' : ''}`}
+                      aria-pressed={task.completed}
+                      aria-label={`Marcar tarea: ${task.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleTask?.(task)
+                      }}
                     >
-                      <span className="cal-resize-grip" aria-hidden="true" />
-                    </div>
-                  )}
-
-                  {isDraggingThis && (
-                    <div className="cal-drag-pill" aria-live="polite">
-                      {displayStart} – {displayEnd}
-                    </div>
-                  )}
-
-                  <span className="cal-event-title">{event.title}</span>
-                  <span className="cal-event-time">
-                    ◷ {displayStart} – {displayEnd}
-                  </span>
-                  {showNotes && <span className="cal-event-notes">{event.notes}</span>}
-
-                  {!clippedBottom && (
-                    <div
-                      className="cal-resize-handle cal-resize-handle--bottom"
-                      aria-label={`Ajustar hora de finalización de ${event.title}`}
-                      onPointerDown={(e) => startGesture(e, event, 'resize-bottom')}
-                      onPointerMove={handlePointerMove}
-                      onPointerUp={(e) => finishGesture(e, false)}
-                      onPointerCancel={(e) => finishGesture(e, true)}
-                    >
-                      <span className="cal-resize-grip" aria-hidden="true" />
-                    </div>
+                      {task.completed ? '✓' : ''}
+                    </button>
+                    <span className={`cal-event-title${task.completed ? ' done' : ''}`}>
+                      {task.title}
+                    </span>
+                  </div>
+                  {!isCompactBlock && (
+                    <span className="cal-event-time">
+                      ◷ {formatTime12h(task.dueTime!)}
+                      {isRecurring ? ' · ↻' : ''}
+                    </span>
                   )}
                 </div>
               )
-            },
-          )}
+            }
+
+            const { event, clippedTop, clippedBottom } = entry
+            const isDraggingThis = Boolean(
+              dragState?.isDragging && dragState.event.id === event.id,
+            )
+            const displayStart = isDraggingThis
+              ? formatMinutes12h(dragState!.previewStart)
+              : formatTime12h(event.startTime)
+            const displayEnd = isDraggingThis
+              ? formatMinutes12h(dragState!.previewEnd)
+              : formatTime12h(event.endTime)
+            const showNotes = Boolean(event.notes) && heightPx >= 68
+            const eventColor =
+              calendarColorMap[event.calendarId ?? DEFAULT_CALENDAR_ID] ?? '#7D987C'
+
+            return (
+              <div
+                key={event.id}
+                data-event-block="true"
+                role="button"
+                tabIndex={0}
+                aria-label={`${event.title}, ${displayStart} a ${displayEnd}. Toca para editar o arrastra para ajustar.`}
+                className={[
+                  'cal-event-block',
+                  isCompactBlock ? 'cal-event-block--compact' : '',
+                  clippedTop ? 'cal-event-block--clipped-top' : '',
+                  clippedBottom ? 'cal-event-block--clipped-bottom' : '',
+                  isDraggingThis ? 'cal-event-block--dragging' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                style={
+                  {
+                    top: `${topPx}px`,
+                    height: `${heightPx}px`,
+                    left: `calc(${leftPct}% + 2px)`,
+                    width: `calc(${widthPct}% - 4px)`,
+                    '--event-color': eventColor,
+                  } as CSSProperties
+                }
+                onPointerDown={(e) => startGesture(e, event, 'move')}
+                onPointerMove={handlePointerMove}
+                onPointerUp={(e) => finishGesture(e, false)}
+                onPointerCancel={(e) => finishGesture(e, true)}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  if (suppressClickRef.current) return
+                  onEditEvent(event)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    onEditEvent(event)
+                  }
+                }}
+              >
+                {!clippedTop && (
+                  <div
+                    className="cal-resize-handle cal-resize-handle--top"
+                    aria-label={`Ajustar hora de inicio de ${event.title}`}
+                    onPointerDown={(e) => startGesture(e, event, 'resize-top')}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={(e) => finishGesture(e, false)}
+                    onPointerCancel={(e) => finishGesture(e, true)}
+                  >
+                    <span className="cal-resize-grip" aria-hidden="true" />
+                  </div>
+                )}
+
+                {isDraggingThis && (
+                  <div className="cal-drag-pill" aria-live="polite">
+                    {displayStart} – {displayEnd}
+                  </div>
+                )}
+
+                <span className="cal-event-title">{event.title}</span>
+                {heightPx >= 36 && (
+                  <span className="cal-event-time">
+                    ◷ {displayStart} – {displayEnd}
+                  </span>
+                )}
+                {showNotes && <span className="cal-event-notes">{event.notes}</span>}
+
+                {!clippedBottom && (
+                  <div
+                    className="cal-resize-handle cal-resize-handle--bottom"
+                    aria-label={`Ajustar hora de finalización de ${event.title}`}
+                    onPointerDown={(e) => startGesture(e, event, 'resize-bottom')}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={(e) => finishGesture(e, false)}
+                    onPointerCancel={(e) => finishGesture(e, true)}
+                  >
+                    <span className="cal-resize-grip" aria-hidden="true" />
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       </div>
     </div>
