@@ -91,6 +91,8 @@ export function App() {
     reminderQueue,
     taskSyncStatus,
     pendingTaskSyncCount,
+    taskSyncError,
+    lastSyncedAt,
     syncTasksNow,
     addTask,
     updateTask,
@@ -588,13 +590,22 @@ export function App() {
                   isConfigured: auth.isConfigured,
                   isInitializing: auth.isInitializing,
                   userEmail: auth.userEmail,
+                  username: auth.username,
                   status: auth.status,
                   pendingEmail: auth.pendingEmail,
                   errorMessage: auth.errorMessage,
+                  onSignInWithPassword: auth.signInWithPassword,
                   onSendEmailAccess: auth.sendEmailAccess,
                   onVerifyOtpCode: auth.verifyOtpCode,
                   onResetEmailFlow: auth.resetEmailFlow,
                   onSignOut: auth.signOut,
+                }}
+                sync={{
+                  status: taskSyncStatus,
+                  pendingCount: pendingTaskSyncCount,
+                  errorMessage: taskSyncError,
+                  lastSyncedAt,
+                  onSyncNow: () => void syncTasksNow(),
                 }}
                 notificationPrefs={notificationPrefs}
                 reminderQueue={reminderQueue}

@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_CALENDAR_ID } from '../data/calendars'
+import {
+  enqueueEntitySyncMutations,
+  syncAllAgendaEntitiesWithSupabase,
+} from '../services/agendaSync'
 import {
   buildEventReminderOp,
   buildTaskReminderOp,
@@ -7,7 +11,7 @@ import {
   enqueueReminderOperations,
 } from '../services/notifications'
 import { agendaStorage } from '../services/storage'
-import { enqueueTaskSyncMutations, syncTasksWithSupabase } from '../services/taskSync'
+import { enqueueTaskSyncMutations } from '../services/taskSync'
 import type {
   CalendarCategory,
   CalendarCategoryInput,
@@ -15,6 +19,7 @@ import type {
   CalendarEventItem,
   InboxItem,
   QueuedReminderOperation,
+  SyncEntityType,
   TaskDisplayItem,
   TaskEditScope,
   TaskInput,
@@ -41,6 +46,10 @@ interface UseAgendaDataOptions {
   isSupabaseConfigured?: boolean
 }
 
+function getPendingTotalCount(): number {
+  return agendaStorage.loadTaskSyncQueue().length + agendaStorage.loadEntitySyncQueue().length
+}
+
 export function useAgendaData(options: UseAgendaDataOptions = {}) {
   const { userId = null, isOnline = true, isSupabaseConfigured = false } = options
 
@@ -53,16 +62,28 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
   const [reminderQueue, setReminderQueue] = useState<QueuedReminderOperation[]>(() =>
     agendaStorage.loadReminderQueue(),
   )
-  const [pendingTaskSyncCount, setPendingTaskSyncCount] = useState<number>(
-    () => agendaStorage.loadTaskSyncQueue().length,
-  )
-  const [isSyncingTasks, setIsSyncingTasks] = useState(false)
-  const [taskSyncError, setTaskSyncError] = useState<string | null>(null)
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => getPendingTotalCount())
+  const [isSyncing, setIsSyncing] = useState(false)
+  const [syncError, setSyncError] = useState<string | null>(null)
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null)
 
   const tasksRef = useRef(tasks)
+  const calendarsRef = useRef(calendars)
+  const eventsRef = useRef(events)
+  const inboxRef = useRef(inboxItems)
+
   useEffect(() => {
     tasksRef.current = tasks
   }, [tasks])
+  useEffect(() => {
+    calendarsRef.current = calendars
+  }, [calendars])
+  useEffect(() => {
+    eventsRef.current = events
+  }, [events])
+  useEffect(() => {
+    inboxRef.current = inboxItems
+  }, [inboxItems])
 
   const syncInFlightRef = useRef(false)
   const syncTimerRef = useRef<number | null>(null)
@@ -85,7 +106,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       const todayKey = getBogotaNow().dateKey
       const ops: QueuedReminderOperation[] = []
 
-      // Cancelar cualquier recordatorio previo en cola perteneciente a esta serie
       const currentQueue = agendaStorage.loadReminderQueue()
       const prefix = `task:${master.id}:`
       for (const item of currentQueue) {
@@ -122,74 +142,117 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [],
   )
 
-  const reconcileAllRecurringReminders = useCallback((allTasks: TaskItem[]) => {
-    const todayKey = getBogotaNow().dateKey
-    const ops: QueuedReminderOperation[] = []
-    for (const task of allTasks) {
-      if (
-        isRecurringMaster(task) &&
-        task.dueDate &&
-        task.dueTime &&
-        task.reminderMinutesBefore !== null &&
-        task.reminderMinutesBefore !== undefined
-      ) {
-        const upcoming = getUpcomingSeriesOccurrencesForReminders(task, allTasks, todayKey, 14, 7)
-        for (const occ of upcoming) {
-          ops.push(buildTaskReminderOp(occ, 'upsert'))
+  const reconcileAllRecurringReminders = useCallback(
+    (allTasks: TaskItem[], allEvents: CalendarEventItem[]) => {
+      const todayKey = getBogotaNow().dateKey
+      const ops: QueuedReminderOperation[] = []
+
+      for (const task of allTasks) {
+        if (
+          isRecurringMaster(task) &&
+          task.dueDate &&
+          task.dueTime &&
+          task.reminderMinutesBefore !== null &&
+          task.reminderMinutesBefore !== undefined
+        ) {
+          const upcoming = getUpcomingSeriesOccurrencesForReminders(
+            task,
+            allTasks,
+            todayKey,
+            14,
+            7,
+          )
+          for (const occ of upcoming) {
+            ops.push(buildTaskReminderOp(occ, 'upsert'))
+          }
         }
       }
-    }
-    if (ops.length > 0) {
-      setReminderQueue(enqueueReminderOperations(ops))
-    }
-  }, [])
 
-  const runTaskSync = useCallback(async () => {
+      for (const evt of allEvents) {
+        if (
+          !evt.deletedAt &&
+          evt.date >= todayKey &&
+          evt.reminderMinutesBefore !== null &&
+          evt.reminderMinutesBefore !== undefined
+        ) {
+          ops.push(buildEventReminderOp(evt, 'upsert'))
+        }
+      }
+
+      if (ops.length > 0) {
+        setReminderQueue(enqueueReminderOperations(ops))
+      }
+    },
+    [],
+  )
+
+  const runFullSync = useCallback(async () => {
     if (!userId || !isOnline || !isSupabaseConfigured || syncInFlightRef.current) return
     syncInFlightRef.current = true
-    setIsSyncingTasks(true)
-    setTaskSyncError(null)
+    setIsSyncing(true)
+    setSyncError(null)
 
     try {
       let attempts = 0
       while (attempts < 3) {
         attempts += 1
-        const result = await syncTasksWithSupabase(
-          tasksRef.current,
+        const currentSnapshot = {
+          tasks: tasksRef.current,
+          calendars: calendarsRef.current,
+          events: eventsRef.current,
+          inbox: inboxRef.current,
+        }
+
+        const result = await syncAllAgendaEntitiesWithSupabase(
+          currentSnapshot,
           userId,
-          () => tasksRef.current,
+          () => ({
+            tasks: tasksRef.current,
+            calendars: calendarsRef.current,
+            events: eventsRef.current,
+            inbox: inboxRef.current,
+          }),
         )
+
         if (!result.ok) {
-          setPendingTaskSyncCount(result.remainingQueueCount)
-          setTaskSyncError(result.errorMessage ?? 'No se pudo sincronizar con Supabase.')
+          setPendingSyncCount(result.remainingPendingCount)
+          setSyncError(result.errorMessage ?? 'No se pudo sincronizar con Supabase.')
           break
         }
 
-        tasksRef.current = result.mergedTasks
-        setTasks(result.mergedTasks)
-        setPendingTaskSyncCount(result.remainingQueueCount)
-        reconcileAllRecurringReminders(result.mergedTasks)
+        tasksRef.current = result.tasks
+        calendarsRef.current = result.calendars
+        eventsRef.current = result.events
+        inboxRef.current = result.inbox
 
-        if (result.remainingQueueCount === 0) {
+        setTasks(result.tasks)
+        setCalendars(result.calendars)
+        setEvents(result.events)
+        setInboxItems(result.inbox)
+        setPendingSyncCount(result.remainingPendingCount)
+        setLastSyncedAt(new Date().toISOString())
+        reconcileAllRecurringReminders(result.tasks, result.events)
+
+        if (result.remainingPendingCount === 0) {
           break
         }
       }
     } finally {
       syncInFlightRef.current = false
-      setIsSyncingTasks(false)
+      setIsSyncing(false)
     }
   }, [userId, isOnline, isSupabaseConfigured, reconcileAllRecurringReminders])
 
-  const scheduleTaskSync = useCallback(() => {
+  const scheduleFullSync = useCallback(() => {
     if (!userId || !isOnline || !isSupabaseConfigured) return
     if (syncTimerRef.current !== null) {
       window.clearTimeout(syncTimerRef.current)
     }
     syncTimerRef.current = window.setTimeout(() => {
       syncTimerRef.current = null
-      void runTaskSync()
+      void runFullSync()
     }, 350)
-  }, [userId, isOnline, isSupabaseConfigured, runTaskSync])
+  }, [userId, isOnline, isSupabaseConfigured, runFullSync])
 
   useEffect(() => {
     return () => {
@@ -199,19 +262,19 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     }
   }, [])
 
-  // Sincronización automática al autenticar, recuperar red o volver a la PWA
+  // Sincronización automática al autenticar, recuperar internet o volver de segundo plano
   useEffect(() => {
     if (!userId || !isOnline || !isSupabaseConfigured) return
-    void runTaskSync()
+    void runFullSync()
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void runTaskSync()
+        void runFullSync()
       }
     }
     document.addEventListener('visibilitychange', handleVisibility)
     return () => document.removeEventListener('visibilitychange', handleVisibility)
-  }, [userId, isOnline, isSupabaseConfigured, runTaskSync])
+  }, [userId, isOnline, isSupabaseConfigured, runFullSync])
 
   const commitTaskMutations = useCallback(
     (
@@ -222,14 +285,26 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       setTasks(nextTasks)
       agendaStorage.saveTasks(nextTasks)
 
-      const nextQueue = enqueueTaskSyncMutations(mutations)
-      setPendingTaskSyncCount(nextQueue.length)
-      scheduleTaskSync()
+      enqueueTaskSyncMutations(mutations)
+      setPendingSyncCount(getPendingTotalCount())
+      scheduleFullSync()
     },
-    [scheduleTaskSync],
+    [scheduleFullSync],
   )
 
-  // Crear tarea (simple o recurrente)
+  const commitEntityMutations = useCallback(
+    (
+      entity: SyncEntityType,
+      mutations: Array<{ id: string; action: 'upsert' | 'delete'; updatedAt: string }>,
+    ) => {
+      enqueueEntitySyncMutations(mutations.map((m) => ({ ...m, entity })))
+      setPendingSyncCount(getPendingTotalCount())
+      scheduleFullSync()
+    },
+    [scheduleFullSync],
+  )
+
+  // Tareas
   const addTask = useCallback(
     (input: TaskInput): TaskItem => {
       const nowIso = new Date().toISOString()
@@ -273,14 +348,12 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [commitTaskMutations, enqueueSingleTaskReminder, syncSeriesReminders],
   )
 
-  // Actualizar tarea (simple, solo una ocurrencia o toda la serie)
   const updateTask = useCallback(
     (target: TaskDisplayItem, input: TaskInput, scope: TaskEditScope = 'single'): TaskItem | null => {
       const nowIso = new Date().toISOString()
       const currentTasks = tasksRef.current
       const masterId = target.seriesMasterId ?? target.parentTaskId ?? null
 
-      // Caso 1: Editar TODA la serie recurrente
       if (masterId && scope === 'series') {
         const master = currentTasks.find((t) => t.id === masterId)
         if (!master) return null
@@ -328,7 +401,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         return updatedMaster
       }
 
-      // Caso 2: Editar SOLO UNA ocurrencia (virtual o ya materializada)
       if (masterId && target.occurrenceDate && scope === 'single') {
         const occId = target.isVirtualOccurrence
           ? buildOccurrenceId(masterId, target.occurrenceDate)
@@ -381,7 +453,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         return materialized
       }
 
-      // Caso 3: Tarea independiente (puede convertirse en recurrente)
       const existing = currentTasks.find((t) => t.id === target.id)
       if (!existing) return null
 
@@ -433,7 +504,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [commitTaskMutations, enqueueSingleTaskReminder, syncSeriesReminders],
   )
 
-  // Completar / reabrir tarea (soporta ocurrencias virtuales conservando historial)
   const toggleTask = useCallback(
     (target: TaskDisplayItem) => {
       const nowIso = new Date().toISOString()
@@ -501,7 +571,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [commitTaskMutations, enqueueSingleTaskReminder],
   )
 
-  // Reprogramar fecha (y hora opcional) rápidamente desde Tareas, Detalle o Calendario
   const rescheduleTask = useCallback(
     (target: TaskDisplayItem, nextDueDate: string | undefined, nextDueTime?: string) => {
       const resolvedTime = nextDueTime !== undefined ? nextDueTime : target.dueTime
@@ -516,7 +585,8 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
           priority: target.priority,
           completed: target.completed,
           reminderMinutesBefore: nextDueDate && resolvedTime ? target.reminderMinutesBefore : null,
-          recurrenceRule: target.isVirtualOccurrence || target.parentTaskId ? null : target.recurrenceRule,
+          recurrenceRule:
+            target.isVirtualOccurrence || target.parentTaskId ? null : target.recurrenceRule,
           recurrenceEndDate:
             target.isVirtualOccurrence || target.parentTaskId ? null : target.recurrenceEndDate,
         },
@@ -526,14 +596,12 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [updateTask],
   )
 
-  // Eliminar tarea (simple, solo una ocurrencia o toda la serie)
   const deleteTask = useCallback(
     (target: TaskDisplayItem, scope: TaskEditScope = 'single') => {
       const nowIso = new Date().toISOString()
       const currentTasks = tasksRef.current
       const masterId = target.seriesMasterId ?? target.parentTaskId ?? null
 
-      // Caso 1: Eliminar TODA la serie recurrente
       if (masterId && scope === 'series') {
         const master = currentTasks.find((t) => t.id === masterId)
         const affectedMutations: Array<{ taskId: string; action: 'delete'; updatedAt: string }> = []
@@ -558,7 +626,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         return
       }
 
-      // Caso 2: Eliminar SOLO UNA ocurrencia de una serie recurrente (tombstone por fecha)
       if (masterId && target.occurrenceDate && scope === 'single') {
         const occId = target.isVirtualOccurrence
           ? buildOccurrenceId(masterId, target.occurrenceDate)
@@ -597,7 +664,6 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         return
       }
 
-      // Caso 3: Eliminar tarea independiente
       const existing = currentTasks.find((t) => t.id === target.id)
       if (!existing) return
 
@@ -613,9 +679,10 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     [commitTaskMutations, enqueueSingleTaskReminder, syncSeriesReminders],
   )
 
-  // Eventos
+  // Eventos (con sincronización multidispositivo y eliminación lógica)
   const addEvent = useCallback(
     (input: CalendarEventInput): CalendarEventItem => {
+      const nowIso = new Date().toISOString()
       const newEvent: CalendarEventItem = {
         id: createId('evt'),
         title: input.title.trim(),
@@ -625,14 +692,16 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         calendarId: input.calendarId || DEFAULT_CALENDAR_ID,
         reminderMinutesBefore: input.reminderMinutesBefore ?? null,
         notes: input.notes?.trim() || undefined,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
       }
 
-      setEvents((current) => {
-        const next = [...current, newEvent]
-        agendaStorage.saveEvents(next)
-        return next
-      })
+      const nextEvents = [...eventsRef.current, newEvent]
+      eventsRef.current = nextEvents
+      setEvents(nextEvents)
+      agendaStorage.saveEvents(nextEvents)
+      commitEntityMutations('event', [{ id: newEvent.id, action: 'upsert', updatedAt: nowIso }])
 
       if (newEvent.reminderMinutesBefore !== null && newEvent.reminderMinutesBefore !== undefined) {
         syncEventReminder(newEvent, 'upsert')
@@ -640,36 +709,39 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
 
       return newEvent
     },
-    [syncEventReminder],
+    [commitEntityMutations, syncEventReminder],
   )
 
   const updateEvent = useCallback(
     (id: string, input: CalendarEventInput) => {
+      const nowIso = new Date().toISOString()
       let updatedEvent: CalendarEventItem | null = null
-      setEvents((current) => {
-        const next = current.map((event) => {
-          if (event.id !== id) return event
-          updatedEvent = {
-            ...event,
-            title: input.title.trim(),
-            date: input.date,
-            startTime: input.startTime,
-            endTime: input.endTime,
-            calendarId: input.calendarId ?? event.calendarId ?? DEFAULT_CALENDAR_ID,
-            reminderMinutesBefore:
-              input.reminderMinutesBefore !== undefined
-                ? input.reminderMinutesBefore
-                : (event.reminderMinutesBefore ?? null),
-            notes: input.notes?.trim() || undefined,
-          }
-          return updatedEvent
-        })
-        agendaStorage.saveEvents(next)
-        return next
+      const nextEvents = eventsRef.current.map((event) => {
+        if (event.id !== id) return event
+        updatedEvent = {
+          ...event,
+          title: input.title.trim(),
+          date: input.date,
+          startTime: input.startTime,
+          endTime: input.endTime,
+          calendarId: input.calendarId ?? event.calendarId ?? DEFAULT_CALENDAR_ID,
+          reminderMinutesBefore:
+            input.reminderMinutesBefore !== undefined
+              ? input.reminderMinutesBefore
+              : (event.reminderMinutesBefore ?? null),
+          notes: input.notes?.trim() || undefined,
+          updatedAt: nowIso,
+        }
+        return updatedEvent
       })
+
+      eventsRef.current = nextEvents
+      setEvents(nextEvents)
+      agendaStorage.saveEvents(nextEvents)
 
       if (updatedEvent) {
         const evt: CalendarEventItem = updatedEvent
+        commitEntityMutations('event', [{ id: evt.id, action: 'upsert', updatedAt: nowIso }])
         syncEventReminder(
           evt,
           evt.reminderMinutesBefore !== null && evt.reminderMinutesBefore !== undefined
@@ -678,86 +750,116 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         )
       }
     },
-    [syncEventReminder],
+    [commitEntityMutations, syncEventReminder],
   )
 
   const deleteEvent = useCallback(
     (id: string) => {
-      const existing = events.find((event) => event.id === id)
-      setEvents((current) => {
-        const next = current.filter((event) => event.id !== id)
-        agendaStorage.saveEvents(next)
-        return next
-      })
-      if (existing) {
-        syncEventReminder(existing, 'cancel')
-      }
+      const existing = eventsRef.current.find((event) => event.id === id)
+      if (!existing) return
+      const nowIso = new Date().toISOString()
+      const nextEvents = eventsRef.current.map((event) =>
+        event.id === id ? { ...event, deletedAt: nowIso, updatedAt: nowIso } : event,
+      )
+      eventsRef.current = nextEvents
+      setEvents(nextEvents)
+      agendaStorage.saveEvents(nextEvents)
+      commitEntityMutations('event', [{ id, action: 'delete', updatedAt: nowIso }])
+      syncEventReminder(existing, 'cancel')
     },
-    [events, syncEventReminder],
+    [commitEntityMutations, syncEventReminder],
   )
 
-  // Calendarios personalizados
-  const addCalendar = useCallback((input: CalendarCategoryInput): CalendarCategory => {
-    const newCalendar: CalendarCategory = {
-      id: createId('cal'),
-      name: input.name.trim(),
-      color: input.color,
-      visible: input.visible ?? true,
-    }
+  // Calendarios personalizados (con sincronización multidispositivo)
+  const addCalendar = useCallback(
+    (input: CalendarCategoryInput): CalendarCategory => {
+      const nowIso = new Date().toISOString()
+      const newCalendar: CalendarCategory = {
+        id: createId('cal'),
+        name: input.name.trim(),
+        color: input.color,
+        visible: input.visible ?? true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      }
 
-    setCalendars((current) => {
-      const next = [...current, newCalendar]
-      agendaStorage.saveCalendars(next)
-      return next
-    })
+      const nextCalendars = [...calendarsRef.current, newCalendar]
+      calendarsRef.current = nextCalendars
+      setCalendars(nextCalendars)
+      agendaStorage.saveCalendars(nextCalendars)
+      commitEntityMutations('calendar', [
+        { id: newCalendar.id, action: 'upsert', updatedAt: nowIso },
+      ])
 
-    return newCalendar
-  }, [])
+      return newCalendar
+    },
+    [commitEntityMutations],
+  )
 
-  const updateCalendar = useCallback((id: string, input: CalendarCategoryInput) => {
-    setCalendars((current) => {
-      const next = current.map((calendar) =>
+  const updateCalendar = useCallback(
+    (id: string, input: CalendarCategoryInput) => {
+      const nowIso = new Date().toISOString()
+      const nextCalendars = calendarsRef.current.map((calendar) =>
         calendar.id === id
           ? {
               ...calendar,
               name: input.name.trim(),
               color: input.color,
               visible: input.visible ?? calendar.visible,
+              updatedAt: nowIso,
             }
           : calendar,
       )
-      agendaStorage.saveCalendars(next)
-      return next
-    })
-  }, [])
+      calendarsRef.current = nextCalendars
+      setCalendars(nextCalendars)
+      agendaStorage.saveCalendars(nextCalendars)
+      commitEntityMutations('calendar', [{ id, action: 'upsert', updatedAt: nowIso }])
+    },
+    [commitEntityMutations],
+  )
 
-  const toggleCalendarVisibility = useCallback((id: string) => {
-    setCalendars((current) => {
-      const next = current.map((calendar) =>
-        calendar.id === id ? { ...calendar, visible: !calendar.visible } : calendar,
+  const toggleCalendarVisibility = useCallback(
+    (id: string) => {
+      const nowIso = new Date().toISOString()
+      const nextCalendars = calendarsRef.current.map((calendar) =>
+        calendar.id === id
+          ? { ...calendar, visible: !calendar.visible, updatedAt: nowIso }
+          : calendar,
       )
-      agendaStorage.saveCalendars(next)
-      return next
-    })
-  }, [])
+      calendarsRef.current = nextCalendars
+      setCalendars(nextCalendars)
+      agendaStorage.saveCalendars(nextCalendars)
+      commitEntityMutations('calendar', [{ id, action: 'upsert', updatedAt: nowIso }])
+    },
+    [commitEntityMutations],
+  )
 
   const deleteCalendar = useCallback(
     (id: string, fallbackCalendarId: string) => {
-      // Reasignar eventos y tareas asociados al calendario de respaldo para no perder datos
-      setEvents((current) => {
-        const next = current.map((event) =>
-          (event.calendarId ?? DEFAULT_CALENDAR_ID) === id
-            ? { ...event, calendarId: fallbackCalendarId }
-            : event,
-        )
-        agendaStorage.saveEvents(next)
-        return next
-      })
-
+      const activeCount = calendarsRef.current.filter((c) => !c.deletedAt).length
+      if (activeCount <= 1) return
       const nowIso = new Date().toISOString()
+
+      // Reasignar eventos y tareas asociados al calendario de respaldo para no perder datos
+      const eventMutations: Array<{ id: string; action: 'upsert'; updatedAt: string }> = []
+      const nextEvents = eventsRef.current.map((event) => {
+        if ((event.calendarId ?? DEFAULT_CALENDAR_ID) === id && !event.deletedAt) {
+          eventMutations.push({ id: event.id, action: 'upsert', updatedAt: nowIso })
+          return { ...event, calendarId: fallbackCalendarId, updatedAt: nowIso }
+        }
+        return event
+      })
+      if (eventMutations.length > 0) {
+        eventsRef.current = nextEvents
+        setEvents(nextEvents)
+        agendaStorage.saveEvents(nextEvents)
+        commitEntityMutations('event', eventMutations)
+      }
+
       const taskMutations: Array<{ taskId: string; action: 'upsert'; updatedAt: string }> = []
       const nextTasks = tasksRef.current.map((task) => {
-        if (task.calendarId === id) {
+        if (task.calendarId === id && !task.deletedAt) {
           taskMutations.push({ taskId: task.id, action: 'upsert', updatedAt: nowIso })
           return { ...task, calendarId: fallbackCalendarId, updatedAt: nowIso }
         }
@@ -767,44 +869,59 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         commitTaskMutations(nextTasks, taskMutations)
       }
 
-      setCalendars((current) => {
-        if (current.length <= 1) return current
-        const next = current.filter((calendar) => calendar.id !== id)
-        agendaStorage.saveCalendars(next)
-        return next
-      })
+      const nextCalendars = calendarsRef.current.map((calendar) =>
+        calendar.id === id ? { ...calendar, deletedAt: nowIso, updatedAt: nowIso } : calendar,
+      )
+      calendarsRef.current = nextCalendars
+      setCalendars(nextCalendars)
+      agendaStorage.saveCalendars(nextCalendars)
+      commitEntityMutations('calendar', [{ id, action: 'delete', updatedAt: nowIso }])
     },
-    [commitTaskMutations],
+    [commitEntityMutations, commitTaskMutations],
   )
 
-  // Inbox
-  const addInboxItem = useCallback((content: string): InboxItem => {
-    const newItem: InboxItem = {
-      id: createId('inbox'),
-      content: content.trim(),
-      createdAt: new Date().toISOString(),
-    }
+  // Inbox (con sincronización multidispositivo y eliminación lógica)
+  const addInboxItem = useCallback(
+    (content: string): InboxItem => {
+      const nowIso = new Date().toISOString()
+      const newItem: InboxItem = {
+        id: createId('inbox'),
+        content: content.trim(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      }
 
-    setInboxItems((current) => {
-      const next = [newItem, ...current]
-      agendaStorage.saveInbox(next)
-      return next
-    })
+      const nextInbox = [newItem, ...inboxRef.current]
+      inboxRef.current = nextInbox
+      setInboxItems(nextInbox)
+      agendaStorage.saveInbox(nextInbox)
+      commitEntityMutations('inbox', [{ id: newItem.id, action: 'upsert', updatedAt: nowIso }])
 
-    return newItem
-  }, [])
+      return newItem
+    },
+    [commitEntityMutations],
+  )
 
-  const deleteInboxItem = useCallback((id: string) => {
-    setInboxItems((current) => {
-      const next = current.filter((item) => item.id !== id)
-      agendaStorage.saveInbox(next)
-      return next
-    })
-  }, [])
+  const deleteInboxItem = useCallback(
+    (id: string) => {
+      const existing = inboxRef.current.find((item) => item.id === id)
+      if (!existing) return
+      const nowIso = new Date().toISOString()
+      const nextInbox = inboxRef.current.map((item) =>
+        item.id === id ? { ...item, deletedAt: nowIso, updatedAt: nowIso } : item,
+      )
+      inboxRef.current = nextInbox
+      setInboxItems(nextInbox)
+      agendaStorage.saveInbox(nextInbox)
+      commitEntityMutations('inbox', [{ id, action: 'delete', updatedAt: nowIso }])
+    },
+    [commitEntityMutations],
+  )
 
   const convertInboxToTask = useCallback(
     (id: string) => {
-      const itemToConvert = inboxItems.find((item) => item.id === id)
+      const itemToConvert = inboxRef.current.find((item) => item.id === id && !item.deletedAt)
       if (!itemToConvert) return null
 
       const createdTask = addTask({
@@ -816,46 +933,58 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       deleteInboxItem(id)
       return createdTask
     },
-    [inboxItems, addTask, deleteInboxItem],
+    [addTask, deleteInboxItem],
   )
 
   const reloadFromStorage = useCallback(() => {
     const loadedTasks = agendaStorage.loadTasks()
+    const loadedCalendars = agendaStorage.loadCalendars()
+    const loadedEvents = agendaStorage.loadEvents()
+    const loadedInbox = agendaStorage.loadInbox()
     tasksRef.current = loadedTasks
-    setCalendars(agendaStorage.loadCalendars())
+    calendarsRef.current = loadedCalendars
+    eventsRef.current = loadedEvents
+    inboxRef.current = loadedInbox
+    setCalendars(loadedCalendars)
     setTasks(loadedTasks)
-    setEvents(agendaStorage.loadEvents())
-    setInboxItems(agendaStorage.loadInbox())
+    setEvents(loadedEvents)
+    setInboxItems(loadedInbox)
     setReminderQueue(agendaStorage.loadReminderQueue())
-    setPendingTaskSyncCount(agendaStorage.loadTaskSyncQueue().length)
+    setPendingSyncCount(getPendingTotalCount())
   }, [])
 
   const reloadReminderQueue = useCallback(() => {
     setReminderQueue(agendaStorage.loadReminderQueue())
   }, [])
 
+  // Vistas filtradas sin tombstones eliminados para el resto de la UI
+  const activeEvents = useMemo(() => events.filter((e) => !e.deletedAt), [events])
+  const activeCalendars = useMemo(() => calendars.filter((c) => !c.deletedAt), [calendars])
+  const activeInboxItems = useMemo(() => inboxItems.filter((i) => !i.deletedAt), [inboxItems])
+
   const taskSyncStatus: TaskSyncStatus = !isSupabaseConfigured || !userId
     ? 'local_only'
     : !isOnline
       ? 'offline'
-      : isSyncingTasks
+      : isSyncing
         ? 'syncing'
-        : taskSyncError
+        : syncError
           ? 'error'
-          : pendingTaskSyncCount > 0
+          : pendingSyncCount > 0
             ? 'pending'
             : 'synced'
 
   return {
     tasks,
-    events,
-    inboxItems,
-    calendars,
+    events: activeEvents,
+    inboxItems: activeInboxItems,
+    calendars: activeCalendars,
     reminderQueue,
     taskSyncStatus,
-    pendingTaskSyncCount,
-    taskSyncError,
-    syncTasksNow: runTaskSync,
+    pendingTaskSyncCount: pendingSyncCount,
+    taskSyncError: syncError,
+    lastSyncedAt,
+    syncTasksNow: runFullSync,
     addTask,
     updateTask,
     toggleTask,

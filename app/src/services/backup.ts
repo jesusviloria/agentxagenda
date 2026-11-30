@@ -102,7 +102,9 @@ function isValidEvent(value: unknown): value is CalendarEventItem {
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number') &&
-    (value.notes === undefined || typeof value.notes === 'string')
+    (value.notes === undefined || typeof value.notes === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 
@@ -113,7 +115,10 @@ function isValidCalendar(value: unknown): value is CalendarCategory {
     typeof value.name === 'string' &&
     typeof value.color === 'string' &&
     typeof value.visible === 'boolean' &&
-    (value.isDefault === undefined || typeof value.isDefault === 'boolean')
+    (value.isDefault === undefined || typeof value.isDefault === 'boolean') &&
+    (value.createdAt === undefined || typeof value.createdAt === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 
@@ -122,7 +127,9 @@ function isValidInboxItem(value: unknown): value is InboxItem {
   return (
     typeof value.id === 'string' &&
     typeof value.content === 'string' &&
-    typeof value.createdAt === 'string'
+    typeof value.createdAt === 'string' &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 

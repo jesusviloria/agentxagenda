@@ -86,10 +86,21 @@ export interface TaskSyncQueueItem {
   updatedAt: string
 }
 
+export type SyncEntityType = 'calendar' | 'event' | 'inbox'
+
+export interface EntitySyncQueueItem {
+  entity: SyncEntityType
+  id: string
+  action: 'upsert' | 'delete'
+  updatedAt: string
+}
+
 export interface InboxItem {
   id: string
   content: string
   createdAt: string
+  updatedAt?: string
+  deletedAt?: string | null
 }
 
 export interface CalendarCategory {
@@ -98,6 +109,9 @@ export interface CalendarCategory {
   color: string
   visible: boolean
   isDefault?: boolean
+  createdAt?: string
+  updatedAt?: string
+  deletedAt?: string | null
 }
 
 export interface CalendarCategoryInput {
@@ -116,6 +130,8 @@ export interface CalendarEventItem {
   reminderMinutesBefore?: number | null
   notes?: string
   createdAt: string
+  updatedAt?: string
+  deletedAt?: string | null
 }
 
 export interface CalendarEventInput {

@@ -20,23 +20,39 @@ import {
   syncReminderQueueWithBackend,
 } from '../services/notifications'
 import { getCurrentAccessToken } from '../services/supabase'
-import type { NotificationPreferences, QueuedReminderOperation } from '../types/agenda'
+import type {
+  NotificationPreferences,
+  QueuedReminderOperation,
+  TaskSyncStatus,
+} from '../types/agenda'
+import { formatTimestampEs } from '../utils/dateTime'
 
 interface SettingsAuthProps {
   isConfigured: boolean
   isInitializing: boolean
   userEmail: string | null
+  username: string | null
   status: EmailAuthStatus
   pendingEmail: string
   errorMessage: string | null
+  onSignInWithPassword: (identifier: string, password: string) => Promise<boolean>
   onSendEmailAccess: (email: string) => Promise<boolean>
   onVerifyOtpCode: (code: string) => Promise<boolean>
   onResetEmailFlow: () => void
   onSignOut: () => Promise<void>
 }
 
+interface SettingsSyncProps {
+  status: TaskSyncStatus
+  pendingCount: number
+  errorMessage: string | null
+  lastSyncedAt: string | null
+  onSyncNow: () => void
+}
+
 interface SettingsPageProps {
   auth: SettingsAuthProps
+  sync: SettingsSyncProps
   notificationPrefs: NotificationPreferences
   reminderQueue: QueuedReminderOperation[]
   onUpdateNotificationPrefs: (next: NotificationPreferences) => void
@@ -54,6 +70,7 @@ interface PendingImport {
 
 export function SettingsPage({
   auth,
+  sync,
   notificationPrefs,
   reminderQueue,
   onUpdateNotificationPrefs,
@@ -63,6 +80,9 @@ export function SettingsPage({
   const meta = PAGE_META.settings
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
+  const [loginMethod, setLoginMethod] = useState<'password' | 'otp'>('password')
+  const [identifierInput, setIdentifierInput] = useState('')
+  const [passwordInput, setPasswordInput] = useState('')
   const [emailInput, setEmailInput] = useState('')
   const [otpInput, setOtpInput] = useState('')
 
@@ -86,11 +106,35 @@ export function SettingsPage({
     if (!auth.isConfigured) return 'No configurado'
     if (auth.isInitializing) return 'Verificando…'
     if (auth.userEmail) return 'Sesión activa'
+    if (auth.status === 'signing_in') return 'Iniciando sesión…'
     if (auth.status === 'sending') return 'Enviando…'
     if (auth.status === 'awaiting_verification' || auth.status === 'verifying') {
       return 'Esperando código'
     }
     return 'Sin sesión'
+  }
+
+  const getSyncLabel = (): string => {
+    switch (sync.status) {
+      case 'synced':
+        return sync.lastSyncedAt
+          ? `Sincronizado (${formatTimestampEs(sync.lastSyncedAt)})`
+          : 'Sincronizado en Supabase'
+      case 'syncing':
+        return 'Sincronizando cambios…'
+      case 'pending':
+        return `${sync.pendingCount} ${sync.pendingCount === 1 ? 'cambio pendiente' : 'cambios pendientes'} de subir`
+      case 'offline':
+        return sync.pendingCount > 0
+          ? `Sin conexión · ${sync.pendingCount} cambios guardados localmente`
+          : 'Sin conexión · modo offline activo'
+      case 'error':
+        return sync.errorMessage
+          ? `Error al sincronizar: ${sync.errorMessage}`
+          : 'Error al sincronizar'
+      default:
+        return 'Solo almacenamiento local'
+    }
   }
 
   const getStatusLabel = (): { text: string; tone: 'active' | 'denied' | 'idle' } => {
@@ -104,6 +148,15 @@ export function SettingsPage({
   }
 
   const pushState = getStatusLabel()
+
+  const handlePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const ok = await auth.onSignInWithPassword(identifierInput, passwordInput)
+    if (ok) {
+      setPasswordInput('')
+      setIdentifierInput('')
+    }
+  }
 
   const handleEmailSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -243,34 +296,55 @@ export function SettingsPage({
       <PageHeader title={meta.title} subtitle={meta.subtitle} />
 
       <div className="stack">
-        <Card title="Cuenta de notificaciones" badge={getAuthBadge()} narrow>
+        <Card title="Cuenta y sincronización" badge={getAuthBadge()} narrow>
           {!auth.isConfigured ? (
             <p className="settings-desc">
               Supabase no está configurado en este entorno. La agenda sigue funcionando localmente
               sin conexión.
             </p>
           ) : auth.userEmail ? (
-            <div className="auth-active-row">
-              <div>
-                <div className="task-title">{auth.userEmail}</div>
-                <div className="task-meta">
-                  Sesión autenticada con Supabase para notificaciones push y recordatorios.
+            <>
+              <div className="auth-active-row">
+                <div>
+                  <div className="task-title">
+                    {auth.username ? `@${auth.username}` : auth.userEmail}
+                  </div>
+                  <div className="task-meta">
+                    {auth.username ? `${auth.userEmail} · ` : ''}
+                    Sesión persistente para sincronización multidispositivo y push.
+                  </div>
+                  <div className="task-meta" style={{ marginTop: 4 }}>
+                    Estado: <strong>{getSyncLabel()}</strong>
+                  </div>
+                </div>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={sync.status === 'syncing' || sync.status === 'offline'}
+                    onClick={sync.onSyncNow}
+                  >
+                    {sync.status === 'syncing' ? 'Sincronizando…' : 'Sincronizar ahora'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => void auth.onSignOut()}
+                  >
+                    Cerrar sesión
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => void auth.onSignOut()}
-              >
-                Cerrar sesión
-              </button>
-            </div>
+              <p className="task-meta" style={{ marginTop: 10, marginBottom: 0 }}>
+                Se sincronizan automáticamente tareas, recurrencias, calendarios, eventos e Inbox entre
+                todos tus dispositivos.
+              </p>
+            </>
           ) : auth.status === 'awaiting_verification' || auth.status === 'verifying' ? (
             <form onSubmit={(event) => void handleOtpSubmit(event)}>
               <p className="settings-desc">
-                Enviamos un acceso a <strong>{auth.pendingEmail}</strong>. Puedes abrir el enlace
-                mágico o escribir aquí el código de 6 dígitos (recomendado en la app instalada del
-                iPhone).
+                Enviamos un acceso a <strong>{auth.pendingEmail}</strong>. Ingresa aquí el código de
+                6 dígitos recibido en tu correo.
               </p>
 
               <div className="field">
@@ -312,30 +386,90 @@ export function SettingsPage({
                   disabled={auth.status === 'verifying'}
                   onClick={() => {
                     setOtpInput('')
+                    setLoginMethod('password')
                     auth.onResetEmailFlow()
                   }}
                 >
-                  Cambiar correo
+                  Volver a contraseña
+                </button>
+              </div>
+            </form>
+          ) : loginMethod === 'password' ? (
+            <form onSubmit={(event) => void handlePasswordSubmit(event)}>
+              <p className="settings-desc">
+                Inicia sesión con tu usuario o correo y tu contraseña para sincronizar tareas,
+                calendario, Inbox y notificaciones push entre tus dispositivos.
+              </p>
+
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="auth-identifier-input">Usuario o correo</label>
+                  <input
+                    id="auth-identifier-input"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="username"
+                    value={identifierInput}
+                    onChange={(event) => setIdentifierInput(event.target.value)}
+                    placeholder="jesusviloria"
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="auth-password-input">Contraseña</label>
+                  <input
+                    id="auth-password-input"
+                    type="password"
+                    autoComplete="current-password"
+                    value={passwordInput}
+                    onChange={(event) => setPasswordInput(event.target.value)}
+                    placeholder="••••••••••••"
+                    required
+                  />
+                </div>
+              </div>
+
+              {auth.errorMessage && <p className="form-error">{auth.errorMessage}</p>}
+
+              <div className="settings-actions">
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={auth.status === 'signing_in' || auth.isInitializing}
+                >
+                  {auth.status === 'signing_in' ? 'Iniciando sesión…' : 'Iniciar sesión'}
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    setLoginMethod('otp')
+                    auth.onResetEmailFlow()
+                  }}
+                >
+                  Usar código por correo (Magic Link / OTP)
                 </button>
               </div>
             </form>
           ) : (
             <form onSubmit={(event) => void handleEmailSubmit(event)}>
               <p className="settings-desc">
-                Inicia sesión con tu correo para habilitar notificaciones push reales y sincronizar
-                recordatorios de forma segura. No necesitas contraseña.
+                Acceso alternativo por correo electrónico (Magic Link / código OTP de 6 dígitos).
               </p>
 
               <div className="auth-inline-form">
                 <div className="field auth-email-field">
-                  <label htmlFor="auth-email-input">Correo electrónico</label>
+                  <label htmlFor="auth-email-input">Usuario o correo electrónico</label>
                   <input
                     id="auth-email-input"
-                    type="email"
-                    autoComplete="email"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="username"
                     value={emailInput}
                     onChange={(event) => setEmailInput(event.target.value)}
-                    placeholder="tu-correo@ejemplo.com"
+                    placeholder="jesusviloria o tu correo"
                     required
                   />
                 </div>
@@ -349,6 +483,19 @@ export function SettingsPage({
               </div>
 
               {auth.errorMessage && <p className="form-error">{auth.errorMessage}</p>}
+
+              <div className="settings-actions" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    setLoginMethod('password')
+                    auth.onResetEmailFlow()
+                  }}
+                >
+                  ← Volver a usuario y contraseña
+                </button>
+              </div>
             </form>
           )}
         </Card>
@@ -365,7 +512,8 @@ export function SettingsPage({
               <ul>
                 {!auth.userEmail && (
                   <li>
-                    Inicia sesión con tu correo en la tarjeta <strong>Cuenta de notificaciones</strong>.
+                    Inicia sesión con tu usuario o correo en la tarjeta{' '}
+                    <strong>Cuenta y sincronización</strong>.
                   </li>
                 )}
                 {envStatus.isTemporaryTunnel && (

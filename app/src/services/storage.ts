@@ -2,6 +2,7 @@ import { DEFAULT_CALENDAR_ID, INITIAL_CALENDARS } from '../data/calendars'
 import type {
   CalendarCategory,
   CalendarEventItem,
+  EntitySyncQueueItem,
   InboxItem,
   NotificationPreferences,
   QueuedReminderOperation,
@@ -14,14 +15,19 @@ const STORAGE_KEYS = {
   tasks: 'agenda_agentx_tasks_v1',
   events: 'agenda_agentx_events_v1',
   inbox: 'agenda_agentx_inbox_v1',
-  // Claves aditivas para calendarios, notificaciones, sincronización de tareas y zoom
+  // Claves aditivas para calendarios, notificaciones, sincronización y zoom
   calendars: 'agenda_agentx_calendars_v1',
   calendarsSeeded: 'agenda_agentx_calendars_seeded_v1',
   notificationPrefs: 'agenda_agentx_notification_prefs_v1',
   reminderQueue: 'agenda_agentx_reminder_queue_v1',
   taskSyncQueue: 'agenda_agentx_task_sync_queue_v1',
+  entitySyncQueue: 'agenda_agentx_entity_sync_queue_v1',
+  preSyncBackup: 'agenda_agentx_pre_sync_backup_v1',
+  syncedUsers: 'agenda_agentx_synced_users_v1',
   calendarZoom: 'agenda_agentx_cal_zoom_v1',
 } as const
+
+export const SEEDED_EPOCH_ISO = '1970-01-01T00:00:00.000Z'
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
   enabled: false,
@@ -84,6 +90,16 @@ function isValidTaskSyncQueueItem(value: unknown): value is TaskSyncQueueItem {
   )
 }
 
+function isValidEntitySyncQueueItem(value: unknown): value is EntitySyncQueueItem {
+  if (!isRecord(value)) return false
+  return (
+    (value.entity === 'calendar' || value.entity === 'event' || value.entity === 'inbox') &&
+    typeof value.id === 'string' &&
+    (value.action === 'upsert' || value.action === 'delete') &&
+    typeof value.updatedAt === 'string'
+  )
+}
+
 function isValidEvent(value: unknown): value is CalendarEventItem {
   if (!isRecord(value)) return false
   return (
@@ -97,7 +113,9 @@ function isValidEvent(value: unknown): value is CalendarEventItem {
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number') &&
-    (value.notes === undefined || typeof value.notes === 'string')
+    (value.notes === undefined || typeof value.notes === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 
@@ -106,7 +124,9 @@ function isValidInboxItem(value: unknown): value is InboxItem {
   return (
     typeof value.id === 'string' &&
     typeof value.content === 'string' &&
-    typeof value.createdAt === 'string'
+    typeof value.createdAt === 'string' &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 
@@ -117,7 +137,10 @@ function isValidCalendar(value: unknown): value is CalendarCategory {
     typeof value.name === 'string' &&
     typeof value.color === 'string' &&
     typeof value.visible === 'boolean' &&
-    (value.isDefault === undefined || typeof value.isDefault === 'boolean')
+    (value.isDefault === undefined || typeof value.isDefault === 'boolean') &&
+    (value.createdAt === undefined || typeof value.createdAt === 'string') &&
+    (value.updatedAt === undefined || typeof value.updatedAt === 'string') &&
+    (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
 
@@ -205,16 +228,24 @@ export const agendaStorage = {
       }
 
       if (!alreadySeeded) {
-        const seeded = INITIAL_CALENDARS.map((cal) => ({ ...cal }))
+        const seeded = INITIAL_CALENDARS.map((cal) => ({
+          ...cal,
+          createdAt: SEEDED_EPOCH_ISO,
+          updatedAt: SEEDED_EPOCH_ISO,
+        }))
         window.localStorage.setItem(STORAGE_KEYS.calendars, JSON.stringify(seeded))
         window.localStorage.setItem(STORAGE_KEYS.calendarsSeeded, '1')
         return seeded
       }
 
       // Respaldo de seguridad si la lista quedó vacía
-      return [{ ...INITIAL_CALENDARS[0] }]
+      return [{ ...INITIAL_CALENDARS[0], createdAt: SEEDED_EPOCH_ISO, updatedAt: SEEDED_EPOCH_ISO }]
     } catch {
-      return INITIAL_CALENDARS.map((cal) => ({ ...cal }))
+      return INITIAL_CALENDARS.map((cal) => ({
+        ...cal,
+        createdAt: SEEDED_EPOCH_ISO,
+        updatedAt: SEEDED_EPOCH_ISO,
+      }))
     }
   },
   saveCalendars(calendars: CalendarCategory[]): void {
@@ -267,6 +298,54 @@ export const agendaStorage = {
   },
   saveTaskSyncQueue(queue: TaskSyncQueueItem[]): void {
     writeCollection(STORAGE_KEYS.taskSyncQueue, queue)
+  },
+
+  loadEntitySyncQueue(): EntitySyncQueueItem[] {
+    return readCollection(STORAGE_KEYS.entitySyncQueue, isValidEntitySyncQueueItem)
+  },
+  saveEntitySyncQueue(queue: EntitySyncQueueItem[]): void {
+    writeCollection(STORAGE_KEYS.entitySyncQueue, queue)
+  },
+
+  hasUserCompletedInitialSync(userId: string): boolean {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEYS.syncedUsers)
+      if (!raw) return false
+      const parsed: unknown = JSON.parse(raw)
+      return Array.isArray(parsed) && parsed.includes(userId)
+    } catch {
+      return false
+    }
+  },
+  markUserCompletedInitialSync(userId: string): void {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEYS.syncedUsers)
+      const parsed: unknown = raw ? JSON.parse(raw) : []
+      const list = Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string')
+        : []
+      if (!list.includes(userId)) {
+        list.push(userId)
+        window.localStorage.setItem(STORAGE_KEYS.syncedUsers, JSON.stringify(list))
+      }
+    } catch {
+      // Ignorar errores de almacenamiento
+    }
+  },
+
+  savePreSyncBackup(backupJson: string): void {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.preSyncBackup, backupJson)
+    } catch {
+      // Ignorar errores de cuota
+    }
+  },
+  loadPreSyncBackup(): string | null {
+    try {
+      return window.localStorage.getItem(STORAGE_KEYS.preSyncBackup)
+    } catch {
+      return null
+    }
   },
 
   loadCalendarZoom(fallback: number = 64): number {
