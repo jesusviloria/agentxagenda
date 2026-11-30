@@ -1,0 +1,28 @@
+# Sistema operativo
+.DS_Store
+Thumbs.db
+
+# Variables de entorno y secretos (permitir únicamente .env.example)
+.env
+.env.*
+!.env.example
+!app/.env.example
+*.local
+*.pem
+*.key
+
+# Copias de seguridad locales de usuario
+*backup*.json
+
+# Dependencias y compilaciones
+node_modules/
+dist/
+dist-ssr/
+
+# Logs y editores
+logs/
+*.log
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.sw?
