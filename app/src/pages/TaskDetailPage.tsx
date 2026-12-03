@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { DEFAULT_CALENDAR_ID, REMINDER_LEAD_OPTIONS } from '../data/calendars'
 import type {
   CalendarCategory,
+  ProjectItem,
   TaskDisplayItem,
   TaskEditScope,
   TaskPriority,
@@ -18,11 +19,13 @@ interface TaskDetailPageProps {
   task: TaskDisplayItem
   todayKey: string
   calendars: CalendarCategory[]
+  projects?: ProjectItem[]
   backLabel: string
   onBack: () => void
   onToggleComplete: (task: TaskDisplayItem) => void
   onEdit: (task: TaskDisplayItem, scope: TaskEditScope) => void
   onReschedule: (task: TaskDisplayItem, nextDueDate: string | undefined) => void
+  onSetNextAction?: (projectId: string, taskId: string | null) => void
   onDelete: (task: TaskDisplayItem, scope: TaskEditScope) => void
 }
 
@@ -36,14 +39,19 @@ export function TaskDetailPage({
   task,
   todayKey,
   calendars,
+  projects = [],
   backLabel,
   onBack,
   onToggleComplete,
   onEdit,
   onReschedule,
+  onSetNextAction,
   onDelete,
 }: TaskDetailPageProps) {
   const [pendingAction, setPendingAction] = useState<'none' | 'confirm-delete' | 'choose-edit'>('none')
+  const linkedProject = task.projectId
+    ? (projects.find((p) => p.id === task.projectId) ?? null)
+    : null
 
   const isPartOfSeries = Boolean(
     task.seriesMasterId || task.parentTaskId || task.effectiveRecurrenceRule || task.recurrenceRule,
@@ -198,6 +206,9 @@ export function TaskDetailPage({
               <span className={`tag${task.completed ? ' tag--done' : ''}`}>
                 {task.completed ? 'Completada' : 'Pendiente'}
               </span>
+              {task.isNextAction && !task.completed && (
+                <span className="tag tag--next-action">★ Siguiente acción</span>
+              )}
               {recurrenceRule && (
                 <span className="tag">↻ {formatRecurrenceSummary(recurrenceRule, null, todayKey)}</span>
               )}
@@ -251,6 +262,34 @@ export function TaskDetailPage({
             <div className="task-meta-card">
               <span className="task-detail-label">Recordatorio</span>
               <strong>{reminderLabel}</strong>
+            </div>
+          )}
+
+          {linkedProject && (
+            <div className="task-meta-card">
+              <span className="task-detail-label">Proyecto</span>
+              <strong className="task-meta-calendar">
+                <span
+                  className="calendar-select-dot"
+                  style={{ backgroundColor: linkedProject.color ?? '#7D987C' }}
+                  aria-hidden="true"
+                />
+                {linkedProject.name}
+              </strong>
+              {!task.completed && onSetNextAction && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  style={{ marginTop: 6, paddingLeft: 0 }}
+                  onClick={() =>
+                    onSetNextAction(linkedProject.id, task.isNextAction ? null : task.id)
+                  }
+                >
+                  {task.isNextAction
+                    ? 'Quitar como siguiente acción'
+                    : '★ Marcar como siguiente acción'}
+                </button>
+              )}
             </div>
           )}
         </div>

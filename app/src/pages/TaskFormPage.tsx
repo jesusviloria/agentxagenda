@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import { DEFAULT_CALENDAR_ID, REMINDER_LEAD_OPTIONS } from '../data/calendars'
 import type {
   CalendarCategory,
+  ProjectItem,
   TaskDisplayItem,
   TaskEditScope,
   TaskInput,
@@ -20,9 +21,11 @@ interface TaskFormPageProps {
   defaultDueTime?: string
   defaultPriority: TaskPriority
   defaultCalendarId?: string
+  defaultProjectId?: string | null
   defaultTaskReminderMinutes: number
   todayKey: string
   calendars: CalendarCategory[]
+  projects?: ProjectItem[]
   backLabel: string
   onCancel: () => void
   onSave: (input: TaskInput) => void
@@ -42,9 +45,11 @@ export function TaskFormPage({
   defaultDueTime = '',
   defaultPriority,
   defaultCalendarId,
+  defaultProjectId = null,
   defaultTaskReminderMinutes,
   todayKey,
   calendars,
+  projects = [],
   backLabel,
   onCancel,
   onSave,
@@ -81,6 +86,9 @@ export function TaskFormPage({
   const [calendarId, setCalendarId] = useState(
     initialTask?.calendarId ?? defaultCalendarId ?? fallbackCalId,
   )
+  const initialProjectId = initialTask?.projectId ?? defaultProjectId ?? null
+  const [projectId, setProjectId] = useState<string | null>(initialProjectId)
+  const [isNextAction, setIsNextAction] = useState<boolean>(Boolean(initialTask?.isNextAction))
   const [priority, setPriority] = useState<TaskPriority>(initialTask?.priority ?? defaultPriority)
   const [completed, setCompleted] = useState(initialTask?.completed ?? false)
   const [recurrenceRule, setRecurrenceRule] = useState<TaskRecurrenceRule | null>(initialRecurrence)
@@ -114,6 +122,8 @@ export function TaskFormPage({
     dueTime !== (initialTask?.dueTime ?? defaultDueTime) ||
     calendarId !== (initialTask?.calendarId ?? defaultCalendarId ?? fallbackCalId) ||
     priority !== (initialTask?.priority ?? defaultPriority) ||
+    projectId !== initialProjectId ||
+    isNextAction !== Boolean(initialTask?.isNextAction) ||
     recurrenceRule !== initialRecurrence ||
     recurrenceEndDate !== initialRecurrenceEnd
 
@@ -171,6 +181,8 @@ export function TaskFormPage({
       recurrenceEndDate:
         !isEditingSingleOccurrence && recurrenceRule ? recurrenceEndDate || null : null,
       reminderMinutesBefore: dueDate && dueTime ? reminderMinutesBefore : null,
+      projectId: projectId || null,
+      isNextAction: Boolean(projectId && !(mode === 'edit' && completed) && isNextAction),
     })
   }
 
@@ -367,6 +379,48 @@ export function TaskFormPage({
               </div>
             </div>
           </div>
+
+          {projects.length > 0 && (
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="task-full-project">Proyecto (opcional)</label>
+                <select
+                  id="task-full-project"
+                  value={projectId ?? ''}
+                  onChange={(event) => {
+                    const nextProj = event.target.value || null
+                    setProjectId(nextProj)
+                    if (!nextProj) setIsNextAction(false)
+                  }}
+                >
+                  <option value="">Sin proyecto</option>
+                  {projects.map((proj) => {
+                    const parent = proj.parentProjectId
+                      ? projects.find((p) => p.id === proj.parentProjectId)
+                      : null
+                    return (
+                      <option key={proj.id} value={proj.id}>
+                        {parent ? `${parent.name} / ${proj.name}` : proj.name}
+                      </option>
+                    )
+                  })}
+                </select>
+              </div>
+
+              {projectId && (
+                <div className="field" style={{ display: 'flex', alignItems: 'flex-end' }}>
+                  <label className="checkbox-label" style={{ paddingBottom: 10 }}>
+                    <input
+                      type="checkbox"
+                      checked={isNextAction}
+                      onChange={(event) => setIsNextAction(event.target.checked)}
+                    />
+                    <span>Marcar como siguiente acción del proyecto</span>
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="task-form-divider" />
 

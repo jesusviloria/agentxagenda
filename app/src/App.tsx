@@ -5,15 +5,20 @@ import { CalendarManagerModal } from './components/modals/CalendarManagerModal'
 import { EventDetailModal } from './components/modals/EventDetailModal'
 import { EventModal } from './components/modals/EventModal'
 import { InboxCaptureModal } from './components/modals/InboxCaptureModal'
-import { MOCK_TODAY_HABITS, PAGE_META } from './data/mockData'
+import { PAGE_META } from './data/mockData'
 import { useAgendaData } from './hooks/useAgendaData'
 import { useAppUpdate } from './hooks/useAppUpdate'
 import { useAuth } from './hooks/useAuth'
 import { useNetworkStatus } from './hooks/useNetworkStatus'
 import { useTheme } from './hooks/useTheme'
+import { useWorkspaceModules } from './hooks/useWorkspaceModules'
 import { CalendarPage } from './pages/CalendarPage'
+import { FinancePage } from './pages/FinancePage'
+import { HabitsPage } from './pages/HabitsPage'
 import { InboxPage } from './pages/InboxPage'
+import { NotesPage } from './pages/NotesPage'
 import { PlaceholderPage } from './pages/PlaceholderPage'
+import { ProjectsPage } from './pages/ProjectsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { TaskDetailPage } from './pages/TaskDetailPage'
 import { TaskFormPage } from './pages/TaskFormPage'
@@ -26,7 +31,6 @@ import { getCurrentAccessToken } from './services/supabase'
 import type {
   CalendarEventInput,
   CalendarEventItem,
-  HabitItem,
   NotificationPreferences,
   PageId,
   TaskDisplayItem,
@@ -51,6 +55,7 @@ type TaskScreenState =
       kind: 'create'
       defaultDueDate: string
       defaultPriority: TaskPriority
+      defaultProjectId?: string | null
       returnPage: PageId
     }
   | {
@@ -79,11 +84,13 @@ export function App() {
   const [activePage, setActivePage] = useState<PageId>('today')
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCalendarDate, setSelectedCalendarDate] = useState(() => getBogotaNow().dateKey)
-  const [habits, setHabits] = useState<HabitItem[]>(MOCK_TODAY_HABITS)
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() =>
     agendaStorage.loadNotificationPrefs(),
   )
   const [taskScreen, setTaskScreen] = useState<TaskScreenState | null>(null)
+
+  const workspace = useWorkspaceModules()
 
   const {
     tasks,
@@ -100,6 +107,7 @@ export function App() {
     updateTask,
     toggleTask,
     rescheduleTask,
+    setProjectNextAction,
     deleteTask,
     addEvent,
     updateEvent,
@@ -294,11 +302,13 @@ export function App() {
     defaultDueDate = '',
     defaultPriority: TaskPriority = 'media',
     returnPage: PageId = activePage,
+    defaultProjectId: string | null = null,
   ) => {
     setTaskScreen({
       kind: 'create',
       defaultDueDate,
       defaultPriority,
+      defaultProjectId,
       returnPage,
     })
     window.scrollTo({ top: 0, behavior: 'auto' })
@@ -428,14 +438,6 @@ export function App() {
     setActivePage('calendar')
   }
 
-  const handleToggleHabit = (habitId: number) => {
-    setHabits((current) =>
-      current.map((habit) =>
-        habit.id === habitId ? { ...habit, done: !habit.done } : habit,
-      ),
-    )
-  }
-
   const topbarSectionTitle = taskScreen
     ? taskScreen.kind === 'create'
       ? 'Nueva tarea'
@@ -483,6 +485,7 @@ export function App() {
             task={resolvedDetailTask}
             todayKey={now.dateKey}
             calendars={calendars}
+            projects={workspace.projects}
             backLabel={PAGE_META[taskScreen.returnPage].title}
             onBack={() => {
               setActivePage(taskScreen.returnPage)
@@ -498,6 +501,7 @@ export function App() {
                 returnPage: taskScreen.returnPage,
               })
             }}
+            onSetNextAction={setProjectNextAction}
             onDelete={(task, scope) => {
               deleteTask(task, scope)
               setActivePage(taskScreen.returnPage)
@@ -506,15 +510,17 @@ export function App() {
           />
         ) : taskScreen?.kind === 'create' ? (
           <TaskFormPage
-            key={`create:${taskScreen.defaultDueDate}:${taskScreen.defaultPriority}`}
+            key={`create:${taskScreen.defaultDueDate}:${taskScreen.defaultPriority}:${taskScreen.defaultProjectId ?? ''}`}
             mode="create"
             scope="single"
             initialTask={null}
             defaultDueDate={taskScreen.defaultDueDate}
             defaultPriority={taskScreen.defaultPriority}
+            defaultProjectId={taskScreen.defaultProjectId ?? null}
             defaultTaskReminderMinutes={notificationPrefs.defaultTaskLeadMinutes}
             todayKey={now.dateKey}
             calendars={calendars}
+            projects={workspace.projects}
             backLabel={PAGE_META[taskScreen.returnPage].title}
             onCancel={() => {
               setActivePage(taskScreen.returnPage)
@@ -530,9 +536,11 @@ export function App() {
             initialTask={taskScreen.task}
             defaultDueDate={taskScreen.task.dueDate ?? ''}
             defaultPriority={taskScreen.task.priority}
+            defaultProjectId={taskScreen.task.projectId ?? null}
             defaultTaskReminderMinutes={notificationPrefs.defaultTaskLeadMinutes}
             todayKey={now.dateKey}
             calendars={calendars}
+            projects={workspace.projects}
             backLabel="Detalle"
             onCancel={() =>
               setTaskScreen({
@@ -552,7 +560,9 @@ export function App() {
                 events={events}
                 calendars={calendars}
                 calendarColorMap={calendarColorMap}
-                habits={habits}
+                projects={workspace.projects}
+                habits={workspace.habits}
+                habitLogs={workspace.habitLogs}
                 selectedEventId={selectedEventId}
                 onSelectEvent={setSelectedEventId}
                 onToggleTask={toggleTask}
@@ -568,7 +578,11 @@ export function App() {
                 }}
                 onUpdateEvent={updateEvent}
                 onOpenCalendarOnDate={handleOpenCalendarOnDate}
-                onToggleHabit={handleToggleHabit}
+                onToggleHabit={(habitId) => workspace.toggleHabitCompletion(habitId, now.dateKey)}
+                onOpenProject={(projectId) => {
+                  setSelectedProjectId(projectId)
+                  setActivePage('projects')
+                }}
                 onNavigate={handleSelectPage}
               />
             )}
@@ -671,11 +685,59 @@ export function App() {
               />
             )}
 
-            {activePage !== 'today' &&
-              activePage !== 'inbox' &&
-              activePage !== 'tasks' &&
-              activePage !== 'calendar' &&
-              activePage !== 'settings' && <PlaceholderPage page={activePage} />}
+            {activePage === 'projects' && (
+              <ProjectsPage
+                projects={workspace.projects}
+                tasks={tasks}
+                now={now}
+                selectedProjectId={selectedProjectId}
+                onSelectProject={setSelectedProjectId}
+                onAddProject={workspace.addProject}
+                onUpdateProject={workspace.updateProject}
+                onDeleteProject={workspace.deleteProject}
+                onCreateTaskForProject={(projectId) =>
+                  openCreateTaskScreen('', 'media', 'projects', projectId)
+                }
+                onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'projects')}
+                onToggleTask={toggleTask}
+                onSetNextAction={setProjectNextAction}
+              />
+            )}
+
+            {activePage === 'habits' && (
+              <HabitsPage
+                habits={workspace.habits}
+                logs={workspace.habitLogs}
+                now={now}
+                onAddHabit={workspace.addHabit}
+                onUpdateHabit={workspace.updateHabit}
+                onDeleteHabit={workspace.deleteHabit}
+                onToggleCompletion={workspace.toggleHabitCompletion}
+              />
+            )}
+
+            {activePage === 'notes' && (
+              <NotesPage
+                notes={workspace.notes}
+                searchQuery={searchQuery}
+                onAddNote={workspace.addNote}
+                onUpdateNote={workspace.updateNote}
+                onDeleteNote={workspace.deleteNote}
+              />
+            )}
+
+            {activePage === 'finance' && (
+              <FinancePage
+                entries={workspace.financeEntries}
+                projects={workspace.projects}
+                now={now}
+                onAddEntry={workspace.addFinanceEntry}
+                onUpdateEntry={workspace.updateFinanceEntry}
+                onDeleteEntry={workspace.deleteFinanceEntry}
+              />
+            )}
+
+            {activePage === 'agent' && <PlaceholderPage page={activePage} />}
           </>
         )}
       </main>

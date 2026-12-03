@@ -10,6 +10,10 @@ import {
   enqueueReminderOperation,
   enqueueReminderOperations,
 } from '../services/notifications'
+import {
+  applyNextActionSelection,
+  seedInitialProjectTasksIfNeeded,
+} from '../services/repositories/projectsRepository'
 import { agendaStorage } from '../services/storage'
 import { enqueueTaskSyncMutations } from '../services/taskSync'
 import type {
@@ -53,7 +57,14 @@ function getPendingTotalCount(): number {
 export function useAgendaData(options: UseAgendaDataOptions = {}) {
   const { userId = null, isOnline = true, isSupabaseConfigured = false } = options
 
-  const [tasks, setTasks] = useState<TaskItem[]>(() => agendaStorage.loadTasks())
+  const [tasks, setTasks] = useState<TaskItem[]>(() => {
+    const loaded = agendaStorage.loadTasks()
+    const { tasks: withSeeds, addedTasks } = seedInitialProjectTasksIfNeeded(loaded)
+    if (addedTasks.length > 0) {
+      agendaStorage.saveTasks(withSeeds)
+    }
+    return withSeeds
+  })
   const [events, setEvents] = useState<CalendarEventItem[]>(() => agendaStorage.loadEvents())
   const [inboxItems, setInboxItems] = useState<InboxItem[]>(() => agendaStorage.loadInbox())
   const [calendars, setCalendars] = useState<CalendarCategory[]>(() =>
@@ -282,18 +293,42 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
           break
         }
 
-        tasksRef.current = result.tasks
+        // Preservar metadatos locales de proyecto (projectId / isNextAction) hasta su futura migración remota
+        const localProjectMeta = new Map<
+          string,
+          { projectId?: string | null; isNextAction?: boolean }
+        >()
+        for (const t of tasksRef.current) {
+          if (t.projectId !== undefined || t.isNextAction !== undefined) {
+            localProjectMeta.set(t.id, {
+              projectId: t.projectId,
+              isNextAction: t.isNextAction,
+            })
+          }
+        }
+        const mergedWithProjectMeta = result.tasks.map((task) => {
+          const meta = localProjectMeta.get(task.id)
+          if (!meta) return task
+          return {
+            ...task,
+            projectId: task.projectId !== undefined ? task.projectId : meta.projectId,
+            isNextAction: task.isNextAction !== undefined ? task.isNextAction : meta.isNextAction,
+          }
+        })
+        agendaStorage.saveTasks(mergedWithProjectMeta)
+
+        tasksRef.current = mergedWithProjectMeta
         calendarsRef.current = result.calendars
         eventsRef.current = result.events
         inboxRef.current = result.inbox
 
-        setTasks(result.tasks)
+        setTasks(mergedWithProjectMeta)
         setCalendars(result.calendars)
         setEvents(result.events)
         setInboxItems(result.inbox)
         setPendingSyncCount(result.remainingPendingCount)
         setLastSyncedAt(new Date().toISOString())
-        reconcileAllRecurringReminders(result.tasks, result.events)
+        reconcileAllRecurringReminders(mergedWithProjectMeta, result.events)
 
         if (result.remainingPendingCount === 0) {
           break
@@ -376,6 +411,10 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       const reminderMinutesBefore =
         dueDate && dueTime ? (input.reminderMinutesBefore ?? null) : null
 
+      const projectId = input.projectId ?? null
+      const completed = recurrenceRule ? false : Boolean(input.completed)
+      const isNextAction = Boolean(projectId && !completed && input.isNextAction)
+
       const newTask: TaskItem = {
         id: createId('task'),
         title: input.title.trim(),
@@ -385,19 +424,35 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         calendarId: input.calendarId || undefined,
         reminderMinutesBefore,
         priority: input.priority,
-        completed: recurrenceRule ? false : Boolean(input.completed),
+        completed,
         completedAt: !recurrenceRule && input.completed ? nowIso : undefined,
         recurrenceRule,
         recurrenceEndDate: recurrenceRule ? (input.recurrenceEndDate || null) : null,
         parentTaskId: null,
         occurrenceDate: null,
+        projectId,
+        isNextAction,
         deletedAt: null,
         createdAt: nowIso,
         updatedAt: nowIso,
       }
 
-      const nextTasks = [newTask, ...tasksRef.current]
-      commitTaskMutations(nextTasks, [{ taskId: newTask.id, action: 'upsert', updatedAt: nowIso }])
+      let nextTasks = [newTask, ...tasksRef.current]
+      const mutations: Array<{ taskId: string; action: 'upsert' | 'delete'; updatedAt: string }> = [
+        { taskId: newTask.id, action: 'upsert', updatedAt: nowIso },
+      ]
+
+      if (projectId && isNextAction) {
+        const applied = applyNextActionSelection(nextTasks, projectId, newTask.id, nowIso)
+        nextTasks = applied.nextTasks
+        for (const changedId of applied.changedTaskIds) {
+          if (changedId !== newTask.id) {
+            mutations.push({ taskId: changedId, action: 'upsert', updatedAt: nowIso })
+          }
+        }
+      }
+
+      commitTaskMutations(nextTasks, mutations)
 
       if (isRecurringMaster(newTask)) {
         syncSeriesReminders(newTask, nextTasks, false)
@@ -527,6 +582,15 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         nextDueDate && nextDueTime ? (input.reminderMinutesBefore ?? null) : null
       const nextCompleted = recurrenceRule ? false : (input.completed ?? existing.completed)
 
+      const nextProjectId =
+        input.projectId !== undefined ? input.projectId : (existing.projectId ?? null)
+      const nextIsNextAction =
+        !nextProjectId || nextCompleted
+          ? false
+          : input.isNextAction !== undefined
+            ? Boolean(input.isNextAction)
+            : Boolean(existing.isNextAction && nextProjectId === (existing.projectId ?? null))
+
       const updatedTask: TaskItem = {
         ...existing,
         title: input.title.trim(),
@@ -540,13 +604,27 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         reminderMinutesBefore: nextReminder,
         recurrenceRule,
         recurrenceEndDate: recurrenceRule ? (input.recurrenceEndDate || null) : null,
+        projectId: nextProjectId,
+        isNextAction: nextIsNextAction,
         updatedAt: nowIso,
       }
 
-      const nextTasks = currentTasks.map((t) => (t.id === existing.id ? updatedTask : t))
-      commitTaskMutations(nextTasks, [
+      let nextTasks = currentTasks.map((t) => (t.id === existing.id ? updatedTask : t))
+      const mutations: Array<{ taskId: string; action: 'upsert' | 'delete'; updatedAt: string }> = [
         { taskId: updatedTask.id, action: 'upsert', updatedAt: nowIso },
-      ])
+      ]
+
+      if (nextProjectId && nextIsNextAction) {
+        const applied = applyNextActionSelection(nextTasks, nextProjectId, updatedTask.id, nowIso)
+        nextTasks = applied.nextTasks
+        for (const changedId of applied.changedTaskIds) {
+          if (changedId !== updatedTask.id) {
+            mutations.push({ taskId: changedId, action: 'upsert', updatedAt: nowIso })
+          }
+        }
+      }
+
+      commitTaskMutations(nextTasks, mutations)
 
       if (isRecurringMaster(updatedTask)) {
         enqueueSingleTaskReminder(existing, 'cancel', true)
@@ -617,6 +695,8 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         ...existing,
         completed: nextCompleted,
         completedAt: nextCompleted ? nowIso : undefined,
+        // Al completar una siguiente acción no se elige otra automáticamente; se libera para que el usuario decida
+        isNextAction: nextCompleted ? false : existing.isNextAction,
         updatedAt: nowIso,
       }
 
@@ -655,11 +735,31 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
             target.isVirtualOccurrence || target.parentTaskId ? null : target.recurrenceRule,
           recurrenceEndDate:
             target.isVirtualOccurrence || target.parentTaskId ? null : target.recurrenceEndDate,
+          projectId: target.projectId ?? null,
+          isNextAction: target.isNextAction,
         },
         'single',
       )
     },
     [updateTask],
+  )
+
+  const setProjectNextAction = useCallback(
+    (projectId: string, taskId: string | null) => {
+      const nowIso = new Date().toISOString()
+      const { nextTasks, changedTaskIds } = applyNextActionSelection(
+        tasksRef.current,
+        projectId,
+        taskId,
+        nowIso,
+      )
+      if (changedTaskIds.length === 0) return
+      commitTaskMutations(
+        nextTasks,
+        changedTaskIds.map((id) => ({ taskId: id, action: 'upsert', updatedAt: nowIso })),
+      )
+    },
+    [commitTaskMutations],
   )
 
   const deleteTask = useCallback(
@@ -1058,6 +1158,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     updateTask,
     toggleTask,
     rescheduleTask,
+    setProjectNextAction,
     deleteTask,
     addEvent,
     updateEvent,

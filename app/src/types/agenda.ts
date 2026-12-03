@@ -57,6 +57,8 @@ export interface TaskItem {
   recurrenceEndDate?: string | null
   parentTaskId?: string | null
   occurrenceDate?: string | null
+  projectId?: string | null
+  isNextAction?: boolean
   deletedAt?: string | null
 }
 
@@ -78,6 +80,8 @@ export interface TaskInput {
   completed?: boolean
   recurrenceRule?: TaskRecurrenceRule | null
   recurrenceEndDate?: string | null
+  projectId?: string | null
+  isNextAction?: boolean
 }
 
 export interface TaskSyncQueueItem {
@@ -176,4 +180,129 @@ export interface QueuedReminderOperation {
   targetUrl: string
   updatedAt: string
   synced: boolean
+}
+
+// ============================================================================
+// Módulo Proyectos (preparado para futura sincronización con Supabase)
+// ============================================================================
+
+export type ProjectStatus = 'active' | 'paused' | 'completed'
+
+export interface ProjectItem {
+  id: string
+  name: string
+  status: ProjectStatus
+  goal?: string
+  description?: string
+  notes?: string
+  color?: string
+  parentProjectId?: string | null
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface ProjectInput {
+  name: string
+  status: ProjectStatus
+  goal?: string
+  description?: string
+  notes?: string
+  color?: string
+  parentProjectId?: string | null
+}
+
+// ============================================================================
+// Módulo Hábitos (definiciones + registros diarios separados)
+// ============================================================================
+
+export type HabitFrequency = 'daily' | 'specific_days'
+
+export interface HabitDefinition {
+  id: string
+  name: string
+  description?: string
+  color: string
+  frequency: HabitFrequency
+  /** Días de la semana 0=Dom..6=Sáb cuando frequency === 'specific_days' */
+  daysOfWeek: number[]
+  active: boolean
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface HabitInput {
+  name: string
+  description?: string
+  color: string
+  frequency: HabitFrequency
+  daysOfWeek?: number[]
+  active?: boolean
+}
+
+export interface HabitLogItem {
+  id: string
+  habitId: string
+  /** Fecha YYYY-MM-DD en America/Bogota */
+  date: string
+  completedAt: string
+  createdAt: string
+}
+
+// ============================================================================
+// Módulo Notas
+// ============================================================================
+
+export interface NoteItem {
+  id: string
+  title: string
+  content: string
+  color: string
+  tags: string[]
+  isFavorite: boolean
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface NoteInput {
+  title: string
+  content: string
+  color: string
+  tags: string[]
+  isFavorite?: boolean
+}
+
+// ============================================================================
+// Módulo Finanzas (ingresos y gastos personales y por proyecto)
+// ============================================================================
+
+export type FinanceEntryType = 'income' | 'expense'
+
+export type FinancePeriod = 'this_month' | 'last_30_days' | 'this_year' | 'all'
+
+export interface FinanceEntryItem {
+  id: string
+  type: FinanceEntryType
+  description: string
+  amount: number
+  category: string
+  /** Fecha YYYY-MM-DD */
+  date: string
+  projectId?: string | null
+  notes?: string
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface FinanceEntryInput {
+  type: FinanceEntryType
+  description: string
+  amount: number
+  category: string
+  date: string
+  projectId?: string | null
+  notes?: string
 }

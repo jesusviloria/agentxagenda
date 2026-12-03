@@ -4,13 +4,17 @@ import { SelectedEventBar } from '../components/calendar/SelectedEventBar'
 import { Card } from '../components/ui/Card'
 import { PageHeader } from '../components/ui/PageHeader'
 import { DEFAULT_CALENDAR_ID } from '../data/calendars'
-import { MOCK_FEATURED_PROJECT, PAGE_META } from '../data/mockData'
+import { PAGE_META } from '../data/mockData'
+import { computeHabitStats } from '../services/repositories/habitsRepository'
+import { computeProjectMetrics } from '../services/repositories/projectsRepository'
 import type {
   CalendarCategory,
   CalendarEventInput,
   CalendarEventItem,
-  HabitItem,
+  HabitDefinition,
+  HabitLogItem,
   PageId,
+  ProjectItem,
   TaskDisplayItem,
   TaskItem,
   TaskPriority,
@@ -33,7 +37,9 @@ interface TodayPageProps {
   events: CalendarEventItem[]
   calendars: CalendarCategory[]
   calendarColorMap: Record<string, string>
-  habits: HabitItem[]
+  projects: ProjectItem[]
+  habits: HabitDefinition[]
+  habitLogs: HabitLogItem[]
   selectedEventId: string | null
   onSelectEvent: (eventId: string | null) => void
   onToggleTask: (task: TaskDisplayItem) => void
@@ -46,7 +52,8 @@ interface TodayPageProps {
   onDeleteEvent: (id: string) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
   onOpenCalendarOnDate: (dateKey: string) => void
-  onToggleHabit: (habitId: number) => void
+  onToggleHabit: (habitId: string) => void
+  onOpenProject: (projectId: string) => void
   onNavigate: (page: PageId) => void
 }
 
@@ -71,7 +78,9 @@ export function TodayPage({
   events,
   calendars,
   calendarColorMap,
+  projects,
   habits,
+  habitLogs,
   selectedEventId,
   onSelectEvent,
   onToggleTask,
@@ -85,6 +94,7 @@ export function TodayPage({
   onUpdateEvent,
   onOpenCalendarOnDate,
   onToggleHabit,
+  onOpenProject,
   onNavigate,
 }: TodayPageProps) {
   const meta = PAGE_META.today
@@ -156,6 +166,33 @@ export function TodayPage({
   const windowEventsCount = useMemo(
     () => getUpcomingEventsWithinHours(visibleEvents, now, TODAY_WINDOW_HOURS).length,
     [visibleEvents, now],
+  )
+
+  const activeProjectsSummary = useMemo(() => {
+    const activeTasksList = tasks.filter((t) => !t.deletedAt)
+    return projects
+      .filter((p) => !p.parentProjectId && p.status === 'active')
+      .slice(0, 3)
+      .map((project) => {
+        const childIds = projects.filter((c) => c.parentProjectId === project.id).map((c) => c.id)
+        return {
+          project,
+          metrics: computeProjectMetrics(project.id, activeTasksList, childIds),
+        }
+      })
+  }, [projects, tasks])
+
+  const todayHabits = useMemo(
+    () =>
+      habits
+        .filter((h) => h.active)
+        .map((habit) => ({
+          habit,
+          stats: computeHabitStats(habit, habitLogs, now.dateKey),
+        }))
+        .filter((item) => item.stats.scheduledToday)
+        .slice(0, 5),
+    [habits, habitLogs, now.dateKey],
   )
 
   return (
@@ -288,50 +325,87 @@ export function TodayPage({
 
         <div className="stack">
           <Card title="En movimiento" badge="Proyectos">
-            <div className="list-row">
-              <div>
-                <div className="task-title">{MOCK_FEATURED_PROJECT.name}</div>
-                <div className="task-meta">{MOCK_FEATURED_PROJECT.subtitle}</div>
+            {activeProjectsSummary.length > 0 ? (
+              <div className="stack" style={{ gap: 12 }}>
+                {activeProjectsSummary.map(({ project, metrics }) => (
+                  <button
+                    key={project.id}
+                    type="button"
+                    className="today-proj-item"
+                    onClick={() => onOpenProject(project.id)}
+                  >
+                    <div className="list-row" style={{ padding: '4px 0', borderBottom: 0 }}>
+                      <div className="task-text" style={{ textAlign: 'left' }}>
+                        <div className="task-title">{project.name}</div>
+                        <div className="task-meta">
+                          {metrics.nextAction
+                            ? `★ ${metrics.nextAction.title}`
+                            : `${metrics.pendingTasks} pendientes`}
+                        </div>
+                      </div>
+                      <span className="tag">{metrics.progressPercent}%</span>
+                    </div>
+                    <div
+                      className="progress"
+                      style={{ marginTop: 6 }}
+                      aria-label={`Progreso ${metrics.progressPercent}%`}
+                    >
+                      <span style={{ width: `${metrics.progressPercent}%` }} />
+                    </div>
+                  </button>
+                ))}
               </div>
-              <span className="tag">{MOCK_FEATURED_PROJECT.progress}%</span>
-            </div>
-            <div
-              className="progress"
-              aria-label={`Progreso ${MOCK_FEATURED_PROJECT.progress}%`}
-            >
-              <span style={{ width: `${MOCK_FEATURED_PROJECT.progress}%` }} />
-            </div>
+            ) : (
+              <div className="empty" style={{ padding: '20px 10px' }}>
+                <strong>Sin proyectos activos</strong>
+                Organiza tus objetivos en la sección Proyectos.
+              </div>
+            )}
 
             <button type="button" className="quick" onClick={() => onNavigate('projects')}>
-              Ver proyectos →
+              Ver todos los proyectos →
             </button>
           </Card>
 
           <Card title="Pequeños pasos" badge="Hábitos">
-            <div>
-              {habits.map((habit) => (
-                <div className="task" key={habit.id}>
-                  <button
-                    type="button"
-                    className={`check${habit.done ? ' done' : ''}`}
-                    aria-pressed={habit.done}
-                    aria-label={`Marcar hábito: ${habit.title}`}
-                    onClick={() => onToggleHabit(habit.id)}
-                  >
-                    {habit.done ? '✓' : ''}
-                  </button>
-                  <div className="task-text">
-                    <div className="task-title">{habit.title}</div>
+            {todayHabits.length > 0 ? (
+              <div>
+                {todayHabits.map(({ habit, stats }) => (
+                  <div className="task" key={habit.id}>
+                    <button
+                      type="button"
+                      className={`check${stats.completedToday ? ' done' : ''}`}
+                      aria-pressed={stats.completedToday}
+                      aria-label={`Marcar hábito: ${habit.name}`}
+                      onClick={() => onToggleHabit(habit.id)}
+                    >
+                      {stats.completedToday ? '✓' : ''}
+                    </button>
+                    <div className="task-text">
+                      <div className={`task-title${stats.completedToday ? ' done' : ''}`}>
+                        {habit.name}
+                      </div>
+                      <div className="task-meta">🔥 {stats.currentStreak} d</div>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty" style={{ padding: '20px 10px' }}>
+                <strong>Sin hábitos programados hoy</strong>
+                Crea tus hábitos diarios en la sección Hábitos.
+              </div>
+            )}
+
+            <button type="button" className="quick" onClick={() => onNavigate('habits')}>
+              Ir a Hábitos →
+            </button>
           </Card>
         </div>
       </div>
 
       <p className="task-meta demo-footnote">
-        Tus tareas se sincronizan con Supabase cuando tienes sesión activa y siguen disponibles sin conexión. Proyectos y Hábitos aún usan datos de prueba.
+        Tus proyectos, tareas, hábitos, notas y finanzas persisten localmente sin conexión; tareas, eventos e Inbox se sincronizan con Supabase al iniciar sesión.
       </p>
 
       {selectedEvent && (
