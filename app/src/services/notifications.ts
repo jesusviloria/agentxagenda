@@ -69,6 +69,10 @@ export function getPushEnvironmentStatus(): PushEnvironmentStatus {
   }
 }
 
+export const REMINDER_PAST_GRACE_MS = 2 * 60_000
+export const REMINDER_DELIVERY_WINDOW_MS = 15 * 60_000
+const REMINDER_QUEUE_RETENTION_MS = 24 * 60 * 60_000
+
 export function computeBogotaScheduledIso(
   dateKey: string,
   timeHHMM: string,
@@ -81,13 +85,27 @@ export function computeBogotaScheduledIso(
   return new Date(scheduledMs).toISOString()
 }
 
+export function isReminderStillActionable(
+  scheduledForIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!scheduledForIso) return false
+  const scheduledMs = Date.parse(scheduledForIso)
+  if (Number.isNaN(scheduledMs)) return false
+  return scheduledMs >= nowMs - REMINDER_PAST_GRACE_MS
+}
+
 export function buildEventReminderOp(
   event: CalendarEventItem,
   action: 'upsert' | 'cancel',
+  nowMs: number = Date.now(),
 ): QueuedReminderOperation {
   const idempotencyKey = `event:${event.id}`
+  const targetUrl = `/?open=event&id=${encodeURIComponent(event.id)}&date=${encodeURIComponent(event.date)}`
+
   if (
     action === 'cancel' ||
+    event.deletedAt ||
     event.reminderMinutesBefore === undefined ||
     event.reminderMinutesBefore === null
   ) {
@@ -98,8 +116,8 @@ export function buildEventReminderOp(
       itemId: event.id,
       title: event.title,
       body: '',
-      targetUrl: `/?open=event&id=${encodeURIComponent(event.id)}&date=${encodeURIComponent(event.date)}`,
-      updatedAt: new Date().toISOString(),
+      targetUrl,
+      updatedAt: new Date(nowMs).toISOString(),
       synced: false,
     }
   }
@@ -110,16 +128,30 @@ export function buildEventReminderOp(
     event.reminderMinutesBefore,
   )
 
+  if (!isReminderStillActionable(scheduledForIso, nowMs)) {
+    return {
+      idempotencyKey,
+      action: 'cancel',
+      itemType: 'event',
+      itemId: event.id,
+      title: event.title,
+      body: '',
+      targetUrl,
+      updatedAt: new Date(nowMs).toISOString(),
+      synced: false,
+    }
+  }
+
   return {
     idempotencyKey,
-    action: scheduledForIso ? 'upsert' : 'cancel',
+    action: 'upsert',
     itemType: 'event',
     itemId: event.id,
     title: event.title,
     body: `${formatTime12h(event.startTime)} – ${formatTime12h(event.endTime)}${event.notes ? ` · ${event.notes}` : ''}`,
     scheduledForIso: scheduledForIso ?? undefined,
-    targetUrl: `/?open=event&id=${encodeURIComponent(event.id)}&date=${encodeURIComponent(event.date)}`,
-    updatedAt: new Date().toISOString(),
+    targetUrl,
+    updatedAt: new Date(nowMs).toISOString(),
     synced: false,
   }
 }
@@ -127,6 +159,7 @@ export function buildEventReminderOp(
 export function buildTaskReminderOp(
   task: TaskItem | TaskDisplayItem,
   action: 'upsert' | 'cancel',
+  nowMs: number = Date.now(),
 ): QueuedReminderOperation {
   const isOccurrence = Boolean(task.parentTaskId && task.occurrenceDate)
   const idempotencyKey = isOccurrence
@@ -148,7 +181,7 @@ export function buildTaskReminderOp(
       title: task.title,
       body: '',
       targetUrl,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
       synced: false,
     }
   }
@@ -159,38 +192,128 @@ export function buildTaskReminderOp(
     task.reminderMinutesBefore!,
   )
 
+  if (!isReminderStillActionable(scheduledForIso, nowMs)) {
+    return {
+      idempotencyKey,
+      action: 'cancel',
+      itemType: 'task',
+      itemId: task.id,
+      title: task.title,
+      body: '',
+      targetUrl,
+      updatedAt: new Date(nowMs).toISOString(),
+      synced: false,
+    }
+  }
+
   return {
     idempotencyKey,
-    action: scheduledForIso ? 'upsert' : 'cancel',
+    action: 'upsert',
     itemType: 'task',
     itemId: task.id,
     title: `Tarea: ${task.title}`,
     body: `Programada para las ${formatTime12h(task.dueTime!)}`,
     scheduledForIso: scheduledForIso ?? undefined,
     targetUrl,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
     synced: false,
   }
 }
 
-export function enqueueReminderOperations(
-  ops: QueuedReminderOperation[],
-): QueuedReminderOperation[] {
-  if (ops.length === 0) return agendaStorage.loadReminderQueue()
+export interface EnqueueReminderOptions {
+  forceCancelIfMissing?: boolean
+  nowMs?: number
+}
 
-  let next = agendaStorage.loadReminderQueue()
+export function mergeReminderOperationsIntoQueue(
+  currentQueue: QueuedReminderOperation[],
+  ops: QueuedReminderOperation[],
+  options: EnqueueReminderOptions = {},
+): QueuedReminderOperation[] {
+  const nowMs = options.nowMs ?? Date.now()
+  const forceCancelIfMissing = Boolean(options.forceCancelIfMissing)
+
+  let next = currentQueue.filter((item) => {
+    // Limpiar de la cola local recordatorios antiguos ya sincronizados (> 24 h pasados)
+    if (item.synced && item.action === 'upsert' && item.scheduledForIso) {
+      const ms = Date.parse(item.scheduledForIso)
+      if (!Number.isNaN(ms) && ms < nowMs - REMINDER_QUEUE_RETENTION_MS) {
+        return false
+      }
+    }
+    return true
+  })
+
   for (const op of ops) {
-    const existedBefore = next.some((item) => item.idempotencyKey === op.idempotencyKey)
+    const existing = next.find((item) => item.idempotencyKey === op.idempotencyKey)
+
+    // Si ya existe en cola sincronizado exactamente igual, NO volver a marcarlo como pendiente
+    if (
+      existing &&
+      existing.synced &&
+      existing.action === 'upsert' &&
+      op.action === 'upsert' &&
+      existing.scheduledForIso === op.scheduledForIso &&
+      existing.title === op.title &&
+      existing.body === op.body &&
+      existing.targetUrl === op.targetUrl
+    ) {
+      continue
+    }
+
     const filtered = next.filter((item) => item.idempotencyKey !== op.idempotencyKey)
-    next = op.action === 'cancel' && !existedBefore ? filtered : [op, ...filtered]
+
+    if (op.action === 'cancel' && !existing && !forceCancelIfMissing) {
+      next = filtered
+      continue
+    }
+
+    next = [op, ...filtered]
   }
 
+  return next
+}
+
+export function enqueueReminderOperations(
+  ops: QueuedReminderOperation[],
+  options: EnqueueReminderOptions = {},
+): QueuedReminderOperation[] {
+  const current = agendaStorage.loadReminderQueue()
+  if (ops.length === 0) return current
+
+  const next = mergeReminderOperationsIntoQueue(current, ops, options)
   agendaStorage.saveReminderQueue(next)
   return next
 }
 
-export function enqueueReminderOperation(op: QueuedReminderOperation): QueuedReminderOperation[] {
-  return enqueueReminderOperations([op])
+export function enqueueReminderOperation(
+  op: QueuedReminderOperation,
+  options: EnqueueReminderOptions = {},
+): QueuedReminderOperation[] {
+  return enqueueReminderOperations([op], options)
+}
+
+export function preparePendingReminderBatch(
+  queue: QueuedReminderOperation[],
+  nowMs: number = Date.now(),
+): {
+  toSend: QueuedReminderOperation[]
+  expiredUpsertKeys: Set<string>
+} {
+  const toSend: QueuedReminderOperation[] = []
+  const expiredUpsertKeys = new Set<string>()
+
+  for (const item of queue) {
+    if (item.synced) continue
+    if (item.action === 'upsert' && !isReminderStillActionable(item.scheduledForIso, nowMs)) {
+      // Un recordatorio creado offline cuya hora ya expiró no debe dispararse tarde al volver internet
+      expiredUpsertKeys.add(item.idempotencyKey)
+      continue
+    }
+    toSend.push(item)
+  }
+
+  return { toSend, expiredUpsertKeys }
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -228,8 +351,15 @@ export async function syncReminderQueueWithBackend(
   }
 
   const queue = agendaStorage.loadReminderQueue()
-  const pending = queue.filter((item) => !item.synced)
-  if (pending.length === 0) return { syncedCount: 0 }
+  const { toSend, expiredUpsertKeys } = preparePendingReminderBatch(queue)
+
+  if (expiredUpsertKeys.size > 0 && toSend.length === 0) {
+    const cleaned = queue.filter((item) => !expiredUpsertKeys.has(item.idempotencyKey))
+    agendaStorage.saveReminderQueue(cleaned)
+    return { syncedCount: 0 }
+  }
+
+  if (toSend.length === 0) return { syncedCount: 0 }
 
   try {
     const response = await fetch(`${env.supabaseUrl}/functions/v1/reminders-sync`, {
@@ -239,18 +369,26 @@ export async function syncReminderQueueWithBackend(
         apikey: env.supabaseAnonKey,
         Authorization: `Bearer ${accessToken}`,
       },
-      body: JSON.stringify({ operations: pending }),
+      body: JSON.stringify({ operations: toSend }),
     })
 
     if (!response.ok) return { syncedCount: 0 }
 
-    const syncedKeys = new Set(pending.map((item) => item.idempotencyKey))
-    const nextQueue = queue
-      .map((item) => (syncedKeys.has(item.idempotencyKey) ? { ...item, synced: true } : item))
+    const syncedUpdatedAtByKey = new Map(
+      toSend.map((item) => [item.idempotencyKey, item.updatedAt]),
+    )
+    const latestQueue = agendaStorage.loadReminderQueue()
+    const nextQueue = latestQueue
+      .filter((item) => !expiredUpsertKeys.has(item.idempotencyKey))
+      .map((item) =>
+        syncedUpdatedAtByKey.get(item.idempotencyKey) === item.updatedAt
+          ? { ...item, synced: true }
+          : item,
+      )
       .filter((item) => !(item.action === 'cancel' && item.synced))
 
     agendaStorage.saveReminderQueue(nextQueue)
-    return { syncedCount: pending.length }
+    return { syncedCount: toSend.length }
   } catch {
     return { syncedCount: 0 }
   }

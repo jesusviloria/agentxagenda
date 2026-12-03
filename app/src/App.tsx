@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Sidebar } from './components/layout/Sidebar'
 import { Topbar } from './components/layout/Topbar'
 import { CalendarManagerModal } from './components/modals/CalendarManagerModal'
+import { EventDetailModal } from './components/modals/EventDetailModal'
 import { EventModal } from './components/modals/EventModal'
 import { InboxCaptureModal } from './components/modals/InboxCaptureModal'
 import { MOCK_TODAY_HABITS, PAGE_META } from './data/mockData'
@@ -63,6 +64,7 @@ type TaskScreenState =
 interface EventModalState {
   isOpen: boolean
   event: CalendarEventItem | null
+  duplicateFrom: CalendarEventItem | null
   defaultDate: string
   defaultStartTime: string
   defaultEndTime: string
@@ -127,12 +129,19 @@ export function App() {
 
   const [isCaptureOpen, setIsCaptureOpen] = useState(false)
   const [isCalendarManagerOpen, setIsCalendarManagerOpen] = useState(false)
+  const [detailEventId, setDetailEventId] = useState<string | null>(null)
+
+  const detailEvent = useMemo(
+    () => (detailEventId ? (events.find((e) => e.id === detailEventId) ?? null) : null),
+    [detailEventId, events],
+  )
 
   const [eventModal, setEventModal] = useState<EventModalState>(() => {
     const defaults = getDefaultEventTimes(now)
     return {
       isOpen: false,
       event: null,
+      duplicateFrom: null,
       defaultDate: now.dateKey,
       defaultStartTime: defaults.startTime,
       defaultEndTime: defaults.endTime,
@@ -213,13 +222,7 @@ export function App() {
           const match = events.find((evt) => evt.id === itemId)
           if (match) {
             setSelectedCalendarDate(match.date)
-            setEventModal({
-              isOpen: true,
-              event: match,
-              defaultDate: match.date,
-              defaultStartTime: match.startTime,
-              defaultEndTime: match.endTime,
-            })
+            setDetailEventId(match.id)
           }
         }
       } else if (itemType === 'task') {
@@ -359,19 +362,39 @@ export function App() {
     const freshNow = getBogotaNow()
     setNow(freshNow)
     const defaults = getDefaultEventTimes(freshNow, suggestedHour)
+    setDetailEventId(null)
     setEventModal({
       isOpen: true,
       event: null,
+      duplicateFrom: null,
       defaultDate: dateKey,
       defaultStartTime: defaults.startTime,
       defaultEndTime: defaults.endTime,
     })
   }
 
+  const openEventDetail = (event: CalendarEventItem) => {
+    setDetailEventId(event.id)
+  }
+
   const openEditEvent = (event: CalendarEventItem) => {
+    setDetailEventId(null)
     setEventModal({
       isOpen: true,
       event,
+      duplicateFrom: null,
+      defaultDate: event.date,
+      defaultStartTime: event.startTime,
+      defaultEndTime: event.endTime,
+    })
+  }
+
+  const openDuplicateEvent = (event: CalendarEventItem) => {
+    setDetailEventId(null)
+    setEventModal({
+      isOpen: true,
+      event: null,
+      duplicateFrom: event,
       defaultDate: event.date,
       defaultStartTime: event.startTime,
       defaultEndTime: event.endTime,
@@ -522,7 +545,7 @@ export function App() {
                 onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'today')}
                 onCreateTaskForToday={() => openCreateTaskScreen(now.dateKey, 'alta', 'today')}
                 onCreateEventAt={openCreateEvent}
-                onEditEvent={openEditEvent}
+                onEditEvent={openEventDetail}
                 onUpdateEvent={updateEvent}
                 onOpenCalendarOnDate={handleOpenCalendarOnDate}
                 onToggleHabit={handleToggleHabit}
@@ -576,7 +599,7 @@ export function App() {
                 onCreateTaskOnDate={(dateKey) =>
                   openCreateTaskScreen(dateKey, 'media', 'calendar')
                 }
-                onEditEvent={openEditEvent}
+                onEditEvent={openEventDetail}
                 onUpdateEvent={updateEvent}
                 onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'calendar')}
                 onToggleTask={toggleTask}
@@ -630,15 +653,27 @@ export function App() {
         onCapture={addInboxItem}
       />
 
+      <EventDetailModal
+        event={detailEvent}
+        calendars={calendars}
+        onClose={() => setDetailEventId(null)}
+        onEdit={openEditEvent}
+        onDuplicate={openDuplicateEvent}
+        onDelete={deleteEvent}
+      />
+
       <EventModal
         isOpen={eventModal.isOpen}
         initialEvent={eventModal.event}
+        duplicateFrom={eventModal.duplicateFrom}
         calendars={calendars}
         defaultDate={eventModal.defaultDate}
         defaultStartTime={eventModal.defaultStartTime}
         defaultEndTime={eventModal.defaultEndTime}
         defaultReminderMinutes={notificationPrefs.defaultEventLeadMinutes}
-        onClose={() => setEventModal((current) => ({ ...current, isOpen: false }))}
+        onClose={() =>
+          setEventModal((current) => ({ ...current, isOpen: false, duplicateFrom: null }))
+        }
         onSave={handleSaveEvent}
         onDelete={deleteEvent}
       />

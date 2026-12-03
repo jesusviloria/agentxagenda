@@ -88,14 +88,29 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
   const syncInFlightRef = useRef(false)
   const syncTimerRef = useRef<number | null>(null)
 
-  const syncEventReminder = useCallback((event: CalendarEventItem, action: 'upsert' | 'cancel') => {
-    const nextQueue = enqueueReminderOperation(buildEventReminderOp(event, action))
-    setReminderQueue(nextQueue)
-  }, [])
+  const syncEventReminder = useCallback(
+    (
+      event: CalendarEventItem,
+      action: 'upsert' | 'cancel',
+      forceCancelIfMissing: boolean = false,
+    ) => {
+      const nextQueue = enqueueReminderOperation(buildEventReminderOp(event, action), {
+        forceCancelIfMissing,
+      })
+      setReminderQueue(nextQueue)
+    },
+    [],
+  )
 
   const enqueueSingleTaskReminder = useCallback(
-    (task: TaskItem | TaskDisplayItem, action: 'upsert' | 'cancel') => {
-      const nextQueue = enqueueReminderOperation(buildTaskReminderOp(task, action))
+    (
+      task: TaskItem | TaskDisplayItem,
+      action: 'upsert' | 'cancel',
+      forceCancelIfMissing: boolean = false,
+    ) => {
+      const nextQueue = enqueueReminderOperation(buildTaskReminderOp(task, action), {
+        forceCancelIfMissing,
+      })
       setReminderQueue(nextQueue)
     },
     [],
@@ -103,6 +118,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
 
   const syncSeriesReminders = useCallback(
     (master: TaskItem, allTasks: TaskItem[], cancelOnly: boolean = false) => {
+      const nowMs = Date.now()
       const todayKey = getBogotaNow().dateKey
       const ops: QueuedReminderOperation[] = []
 
@@ -115,7 +131,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
             action: 'cancel',
             body: '',
             scheduledForIso: undefined,
-            updatedAt: new Date().toISOString(),
+            updatedAt: new Date(nowMs).toISOString(),
             synced: false,
           })
         }
@@ -131,12 +147,15 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       ) {
         const upcoming = getUpcomingSeriesOccurrencesForReminders(master, allTasks, todayKey, 14, 7)
         for (const occ of upcoming) {
-          ops.push(buildTaskReminderOp(occ, 'upsert'))
+          const op = buildTaskReminderOp(occ, 'upsert', nowMs)
+          if (op.action === 'upsert') {
+            ops.push(op)
+          }
         }
       }
 
       if (ops.length > 0) {
-        setReminderQueue(enqueueReminderOperations(ops))
+        setReminderQueue(enqueueReminderOperations(ops, { forceCancelIfMissing: cancelOnly, nowMs }))
       }
     },
     [],
@@ -144,12 +163,20 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
 
   const reconcileAllRecurringReminders = useCallback(
     (allTasks: TaskItem[], allEvents: CalendarEventItem[]) => {
+      const nowMs = Date.now()
       const todayKey = getBogotaNow().dateKey
+      const currentQueue = agendaStorage.loadReminderQueue()
+      const queuedUpsertKeys = new Set(
+        currentQueue
+          .filter((item) => item.action === 'upsert')
+          .map((item) => item.idempotencyKey),
+      )
       const ops: QueuedReminderOperation[] = []
 
       for (const task of allTasks) {
         if (
           isRecurringMaster(task) &&
+          !task.deletedAt &&
           task.dueDate &&
           task.dueTime &&
           task.reminderMinutesBefore !== null &&
@@ -163,24 +190,59 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
             7,
           )
           for (const occ of upcoming) {
-            ops.push(buildTaskReminderOp(occ, 'upsert'))
+            const op = buildTaskReminderOp(occ, 'upsert', nowMs)
+            if (op.action === 'upsert') {
+              ops.push(op)
+            }
+          }
+          continue
+        }
+
+        const key =
+          task.parentTaskId && task.occurrenceDate
+            ? `task:${task.parentTaskId}:${task.occurrenceDate}`
+            : `task:${task.id}`
+
+        if (task.deletedAt || task.completed || task.reminderMinutesBefore === null) {
+          if (queuedUpsertKeys.has(key)) {
+            ops.push(buildTaskReminderOp(task, 'cancel', nowMs))
+          }
+          continue
+        }
+
+        if (
+          !isRecurringMaster(task) &&
+          task.dueDate &&
+          task.dueDate >= todayKey &&
+          task.dueTime &&
+          task.reminderMinutesBefore !== undefined
+        ) {
+          const op = buildTaskReminderOp(task, 'upsert', nowMs)
+          if (op.action === 'upsert') {
+            ops.push(op)
           }
         }
       }
 
       for (const evt of allEvents) {
-        if (
-          !evt.deletedAt &&
-          evt.date >= todayKey &&
-          evt.reminderMinutesBefore !== null &&
-          evt.reminderMinutesBefore !== undefined
-        ) {
-          ops.push(buildEventReminderOp(evt, 'upsert'))
+        const key = `event:${evt.id}`
+        if (evt.deletedAt || evt.reminderMinutesBefore === null || evt.reminderMinutesBefore === undefined) {
+          if (queuedUpsertKeys.has(key)) {
+            ops.push(buildEventReminderOp(evt, 'cancel', nowMs))
+          }
+          continue
+        }
+
+        if (evt.date >= todayKey) {
+          const op = buildEventReminderOp(evt, 'upsert', nowMs)
+          if (op.action === 'upsert') {
+            ops.push(op)
+          }
         }
       }
 
       if (ops.length > 0) {
-        setReminderQueue(enqueueReminderOperations(ops))
+        setReminderQueue(enqueueReminderOperations(ops, { nowMs }))
       }
     },
     [],
@@ -396,6 +458,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
               updatedMaster.reminderMinutesBefore !== null
               ? 'upsert'
               : 'cancel',
+            true,
           )
         }
         return updatedMaster
@@ -449,6 +512,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
             materialized.reminderMinutesBefore !== null
             ? 'upsert'
             : 'cancel',
+          true,
         )
         return materialized
       }
@@ -485,7 +549,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       ])
 
       if (isRecurringMaster(updatedTask)) {
-        enqueueSingleTaskReminder(existing, 'cancel')
+        enqueueSingleTaskReminder(existing, 'cancel', true)
         syncSeriesReminders(updatedTask, nextTasks, false)
       } else {
         enqueueSingleTaskReminder(
@@ -496,6 +560,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
             updatedTask.reminderMinutesBefore !== null
             ? 'upsert'
             : 'cancel',
+          true,
         )
       }
 
@@ -540,7 +605,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         commitTaskMutations(nextTasks, [
           { taskId: materialized.id, action: 'upsert', updatedAt: nowIso },
         ])
-        enqueueSingleTaskReminder(materialized, 'cancel')
+        enqueueSingleTaskReminder(materialized, 'cancel', true)
         return
       }
 
@@ -566,6 +631,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
           toggled.reminderMinutesBefore !== null
           ? 'upsert'
           : 'cancel',
+        true,
       )
     },
     [commitTaskMutations, enqueueSingleTaskReminder],
@@ -621,7 +687,9 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
           syncSeriesReminders(master, nextTasks, true)
         }
         if (reminderCancels.length > 0) {
-          setReminderQueue(enqueueReminderOperations(reminderCancels))
+          setReminderQueue(
+            enqueueReminderOperations(reminderCancels, { forceCancelIfMissing: true }),
+          )
         }
         return
       }
@@ -660,7 +728,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         commitTaskMutations(nextTasks, [
           { taskId: tombstone.id, action: 'delete', updatedAt: nowIso },
         ])
-        enqueueSingleTaskReminder(tombstone, 'cancel')
+        enqueueSingleTaskReminder(tombstone, 'cancel', true)
         return
       }
 
@@ -674,7 +742,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       }
       const nextTasks = currentTasks.map((t) => (t.id === existing.id ? tombstone : t))
       commitTaskMutations(nextTasks, [{ taskId: existing.id, action: 'delete', updatedAt: nowIso }])
-      enqueueSingleTaskReminder(existing, 'cancel')
+      enqueueSingleTaskReminder(existing, 'cancel', true)
     },
     [commitTaskMutations, enqueueSingleTaskReminder, syncSeriesReminders],
   )
@@ -747,6 +815,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
           evt.reminderMinutesBefore !== null && evt.reminderMinutesBefore !== undefined
             ? 'upsert'
             : 'cancel',
+          true,
         )
       }
     },
@@ -765,7 +834,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
       setEvents(nextEvents)
       agendaStorage.saveEvents(nextEvents)
       commitEntityMutations('event', [{ id, action: 'delete', updatedAt: nowIso }])
-      syncEventReminder(existing, 'cancel')
+      syncEventReminder(existing, 'cancel', true)
     },
     [commitEntityMutations, syncEventReminder],
   )

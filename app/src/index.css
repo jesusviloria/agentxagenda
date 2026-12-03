@@ -1834,7 +1834,8 @@ h3 {
   position: relative;
   border-bottom-left-radius: var(--radius);
   border-bottom-right-radius: var(--radius);
-  overflow: hidden;
+  overflow: clip;
+  touch-action: pan-y;
 }
 
 .cal-task-block {
@@ -1878,20 +1879,29 @@ h3 {
   color: var(--muted);
 }
 
-/* Multi-day Timeline (3 days & Week) — single vertical scroll */
+/* Multi-day Timeline (3 days & Week) — single vertical scroll (zero nested overflow-y) */
 .cal-multiday-wrap {
   width: 100%;
-  overflow-x: auto;
-  overflow-y: visible;
-  -webkit-overflow-scrolling: touch;
+  overflow: visible;
+  touch-action: pan-y;
 }
 
 .cal-multiday-inner {
-  min-width: 100%;
+  width: 100%;
 }
 
-.cal-multiday-wrap--week .cal-multiday-inner {
-  min-width: 680px;
+.cal-multiday-body {
+  display: grid;
+  grid-template-columns: 60px repeat(var(--cal-cols, 3), minmax(0, 1fr));
+  position: relative;
+  touch-action: pan-y;
+}
+
+.cal-multiday-col {
+  position: relative;
+  border-right: 1px solid var(--line-subtle);
+  cursor: pointer;
+  touch-action: pan-y;
 }
 
 .cal-multiday-head {
@@ -1978,18 +1988,6 @@ h3 {
   border-right: 0;
 }
 
-.cal-multiday-body {
-  display: grid;
-  grid-template-columns: 60px repeat(var(--cal-cols, 3), minmax(0, 1fr));
-  position: relative;
-}
-
-.cal-multiday-col {
-  position: relative;
-  border-right: 1px solid var(--line-subtle);
-  cursor: pointer;
-}
-
 .cal-multiday-col:last-child {
   border-right: 0;
 }
@@ -1999,7 +1997,11 @@ h3 {
 }
 
 .cal-event-block--multi {
-  padding: 4px 6px;
+  padding: 5px 6px 8px;
+  cursor: grab;
+}
+
+.cal-event-block--multi.cal-task-block {
   cursor: pointer;
 }
 
@@ -2009,6 +2011,103 @@ h3 {
 
 .cal-event-block--multi .cal-event-time {
   font-size: 10px;
+}
+
+/* Event Detail Modal */
+.event-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.event-detail-cal {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-strong);
+}
+
+.event-detail-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.event-detail-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--panel-subtle);
+  border: 1px solid var(--line-subtle);
+}
+
+.event-detail-meta-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.event-detail-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+
+.event-detail-meta-row strong {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.event-detail-notes {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--panel-subtle);
+  border: 1px solid var(--line-subtle);
+}
+
+.event-detail-notes p {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.event-detail-confirm {
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--error-bg);
+  border: 1px solid var(--error-line);
+}
+
+.event-detail-confirm strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--danger-ink);
+  margin-bottom: 4px;
+}
+
+.event-detail-confirm p {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--muted-strong);
+}
+
+.event-detail-confirm-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* Month View */
@@ -2842,6 +2941,7 @@ h3 {
   position: relative;
   display: grid;
   grid-template-columns: 68px 1fr;
+  touch-action: pan-y;
 }
 
 .cal-hours-col {
@@ -2877,6 +2977,7 @@ h3 {
 .cal-grid-col {
   position: relative;
   cursor: pointer;
+  touch-action: pan-y;
 }
 
 .cal-hour-line {
@@ -3371,6 +3472,36 @@ h3 {
 
   .cal-timeline {
     grid-template-columns: 56px 1fr;
+  }
+
+  .cal-multiday-head,
+  .cal-multiday-allday,
+  .cal-multiday-body {
+    grid-template-columns: 44px repeat(var(--cal-cols, 3), minmax(0, 1fr));
+  }
+
+  .cal-multiday-wrap--week .cal-multiday-head,
+  .cal-multiday-wrap--week .cal-multiday-allday,
+  .cal-multiday-wrap--week .cal-multiday-body {
+    grid-template-columns: 36px repeat(7, minmax(0, 1fr));
+  }
+
+  .cal-multiday-wrap--week .cal-hour-label {
+    font-size: 8.5px;
+    padding: 0 3px 0 2px;
+  }
+
+  .cal-multiday-wrap--week .cal-event-block--multi {
+    padding: 3px 3px 6px;
+    border-left-width: 3px;
+  }
+
+  .cal-multiday-wrap--week .cal-event-block--multi .cal-event-title {
+    font-size: 9.5px;
+  }
+
+  .cal-multiday-wrap--week .cal-event-block--multi .cal-event-time {
+    display: none;
   }
 
   .cal-hour-label {

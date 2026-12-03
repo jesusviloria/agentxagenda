@@ -85,7 +85,7 @@ const SNAP_MINUTES = 15
 const MIN_DURATION_MINUTES = 15
 const TASK_SLOT_DURATION_MINUTES = 30
 const MAX_DAY_MINUTES = 23 * 60 + 59
-const DRAG_THRESHOLD_PX = 5
+const DRAG_THRESHOLD_PX = 6
 const TOUCH_HOLD_MS = 200
 
 function clamp(value: number, min: number, max: number): number {

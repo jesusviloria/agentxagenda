@@ -12,6 +12,7 @@ import { Modal } from '../ui/Modal'
 interface EventModalProps {
   isOpen: boolean
   initialEvent?: CalendarEventItem | null
+  duplicateFrom?: CalendarEventItem | null
   calendars: CalendarCategory[]
   defaultDate: string
   defaultStartTime: string
@@ -31,6 +32,7 @@ const DURATION_PRESETS = [
 
 function EventModalForm({
   initialEvent,
+  duplicateFrom,
   calendars,
   defaultDate,
   defaultStartTime,
@@ -40,25 +42,32 @@ function EventModalForm({
   onSave,
   onDelete,
 }: Omit<EventModalProps, 'isOpen'>) {
+  const sourceEvent = initialEvent ?? duplicateFrom ?? null
   const fallbackCalendarId =
     calendars.find((c) => c.id === DEFAULT_CALENDAR_ID)?.id ??
     calendars[0]?.id ??
     DEFAULT_CALENDAR_ID
 
   const initialCalId =
-    initialEvent?.calendarId && calendars.some((c) => c.id === initialEvent.calendarId)
-      ? initialEvent.calendarId
+    sourceEvent?.calendarId && calendars.some((c) => c.id === sourceEvent.calendarId)
+      ? sourceEvent.calendarId
       : fallbackCalendarId
 
-  const [title, setTitle] = useState(initialEvent?.title ?? '')
+  const initialDateVal = sourceEvent?.date ?? defaultDate
+  const initialStartVal = sourceEvent?.startTime ?? defaultStartTime
+
+  const [title, setTitle] = useState(sourceEvent?.title ?? '')
   const [calendarId, setCalendarId] = useState(initialCalId)
-  const [date, setDate] = useState(initialEvent?.date ?? defaultDate)
-  const [startTime, setStartTime] = useState(initialEvent?.startTime ?? defaultStartTime)
-  const [endTime, setEndTime] = useState(initialEvent?.endTime ?? defaultEndTime)
-  const [reminderMinutesBefore, setReminderMinutesBefore] = useState<number | null>(
-    initialEvent ? (initialEvent.reminderMinutesBefore ?? null) : defaultReminderMinutes,
-  )
-  const [notes, setNotes] = useState(initialEvent?.notes ?? '')
+  const [date, setDate] = useState(initialDateVal)
+  const [startTime, setStartTime] = useState(initialStartVal)
+  const [endTime, setEndTime] = useState(sourceEvent?.endTime ?? defaultEndTime)
+  const [reminderMinutesBefore, setReminderMinutesBefore] = useState<number | null>(() => {
+    if (sourceEvent) return sourceEvent.reminderMinutesBefore ?? null
+    const initialStartMs = Date.parse(`${initialDateVal}T${initialStartVal}:00-05:00`)
+    const isInitialTimeInPast = !Number.isNaN(initialStartMs) && initialStartMs <= Date.now()
+    return isInitialTimeInPast ? null : defaultReminderMinutes
+  })
+  const [notes, setNotes] = useState(sourceEvent?.notes ?? '')
   const [error, setError] = useState('')
 
   const selectedCalendar =
@@ -267,19 +276,32 @@ function EventModalForm({
 }
 
 export function EventModal(props: EventModalProps) {
-  const { isOpen, initialEvent = null, defaultDate, defaultStartTime, defaultEndTime, onClose } =
-    props
+  const {
+    isOpen,
+    initialEvent = null,
+    duplicateFrom = null,
+    defaultDate,
+    defaultStartTime,
+    defaultEndTime,
+    onClose,
+  } = props
+
+  const modalTitle = initialEvent
+    ? 'Editar evento'
+    : duplicateFrom
+      ? 'Duplicar evento'
+      : 'Nuevo evento'
 
   return (
-    <Modal
-      isOpen={isOpen}
-      title={initialEvent ? 'Editar evento' : 'Nuevo evento'}
-      onClose={onClose}
-    >
+    <Modal isOpen={isOpen} title={modalTitle} onClose={onClose}>
       {isOpen && (
         <EventModalForm
-          key={initialEvent?.id ?? `new-${defaultDate}-${defaultStartTime}-${defaultEndTime}`}
+          key={
+            initialEvent?.id ??
+            (duplicateFrom ? `dup-${duplicateFrom.id}` : `new-${defaultDate}-${defaultStartTime}-${defaultEndTime}`)
+          }
           initialEvent={initialEvent}
+          duplicateFrom={duplicateFrom}
           calendars={props.calendars}
           defaultDate={defaultDate}
           defaultStartTime={defaultStartTime}
