@@ -9,12 +9,13 @@ import type {
 import {
   acquireCalendarScrollLock,
   CALENDAR_DRAG_THRESHOLD_PX,
+  CALENDAR_EVENT_HOLD_MS,
   CALENDAR_LONG_PRESS_MS,
   CALENDAR_MAX_DAY_MINUTES,
-  CALENDAR_MIN_DURATION_MINUTES,
   CALENDAR_MOVE_CANCEL_PX,
-  CALENDAR_SNAP_MINUTES,
+  CALENDAR_RESIZE_THRESHOLD_PX,
   clampNumber,
+  computeEventDragRange,
   computeSelectionRange,
   formatSelectionDuration,
 } from '../../utils/calendarGestures'
@@ -28,7 +29,6 @@ import {
   formatMinutes12h,
   formatTime12h,
   minutesToTime,
-  snapToInterval,
   timeToMinutes,
 } from '../../utils/dateTime'
 
@@ -38,6 +38,8 @@ interface ActiveMultiDragState {
   event: CalendarEventItem
   mode: EventDragMode
   pointerId: number
+  pointerType: string
+  targetEl: HTMLElement
   startClientX: number
   startClientY: number
   origDate: string
@@ -48,6 +50,7 @@ interface ActiveMultiDragState {
   previewEnd: number
   isDragging: boolean
   readyToDrag: boolean
+  movedBeforeActivation: boolean
 }
 
 interface PendingMultiSelection {
@@ -92,12 +95,11 @@ interface DayGridEntry {
   color: string
   completed?: boolean
   timeLabel: string
-  isDragging?: boolean
+  durationLabel?: string
+  dragMode?: EventDragMode
   event?: CalendarEventItem
   task?: TaskDisplayItem
 }
-
-const UNSELECTED_TOUCH_HOLD_MS = 320
 
 function layoutColumns(
   items: DayGridEntry[],
@@ -170,7 +172,7 @@ export function MultiDayTimeline({
   const latestSelectionRef = useRef<CalendarProvisionalSelection | null>(null)
 
   const scrollUnlockRef = useRef<(() => void) | null>(null)
-  const suppressClickRef = useRef(false)
+  const suppressClickUntilRef = useRef(0)
   const bodyRef = useRef<HTMLDivElement | null>(null)
 
   const totalHeightPx = 24 * hourHeight
@@ -222,7 +224,15 @@ export function MultiDayTimeline({
       releaseScrollLock()
 
       if (dragRef.current) {
+        const prevDrag = dragRef.current
         dragRef.current = null
+        try {
+          if (prevDrag.targetEl.hasPointerCapture(prevDrag.pointerId)) {
+            prevDrag.targetEl.releasePointerCapture(prevDrag.pointerId)
+          }
+        } catch {
+          // Ignorar si ya fue liberado
+        }
         setDragState(null)
       }
 
@@ -305,10 +315,9 @@ export function MultiDayTimeline({
           endMin,
           title: evt.title,
           color: calendarColorMap[evt.calendarId ?? DEFAULT_CALENDAR_ID] ?? '#7D987C',
-          timeLabel: isDragged
-            ? `${formatMinutes12h(startMin)} – ${formatMinutes12h(endMin)}`
-            : `${formatTime12h(evt.startTime)} – ${formatTime12h(evt.endTime)}`,
-          isDragging: isDragged,
+          timeLabel: `${formatMinutes12h(startMin)} – ${formatMinutes12h(endMin)}`,
+          durationLabel: formatSelectionDuration(startMin, endMin),
+          dragMode: isDragged ? dragState!.mode : undefined,
           event: evt,
         })
       }
@@ -360,7 +369,7 @@ export function MultiDayTimeline({
   }
 
   // ============================================================================
-  // FASE 2: Selección de nuevo evento por presión prolongada en espacio vacío
+  // ESPACIO VACÍO: Toque corto deselecciona (NO crea); Presión prolongada -> event-selection
   // ============================================================================
 
   const handleColPointerDown = (
@@ -371,7 +380,9 @@ export function MultiDayTimeline({
     if (!pointerEvent.isPrimary || isPinching()) return
 
     const target = pointerEvent.target as HTMLElement
-    if (target.closest('[data-event-block="true"]')) return
+    if (target.closest('[data-event-block="true"]') || target.closest('[data-resize-handle="true"]')) {
+      return
+    }
 
     if (selectedEventId) {
       onSelectEvent(null)
@@ -408,7 +419,7 @@ export function MultiDayTimeline({
       try {
         pending.targetEl.setPointerCapture(pointerId)
       } catch {
-        // El listener touchmove global protege el bloqueo en iOS Safari
+        // El listener touchmove global mantiene bloqueado el scroll en iOS Safari
       }
 
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -522,44 +533,11 @@ export function MultiDayTimeline({
   }
 
   // ============================================================================
-  // FASE 3: Interacción con eventos existentes (Selección -> Mover / Redimensionar)
+  // EVENTO EXISTENTE:
+  // - Toque/clic corto -> selecciona exactamente este evento por su ID estable
+  // - Presión prolongada en táctil (360 ms) o arrastre con ratón -> event-drag (vertical + entre días)
+  // - Arrastre en tiradores superior/inferior (solo si seleccionado) -> event-resize
   // ============================================================================
-
-  const computeNextPosition = (
-    state: ActiveMultiDragState,
-    clientX: number,
-    clientY: number,
-  ): { nextDate: string; nextStart: number; nextEnd: number } => {
-    const rawDeltaMinutes = ((clientY - state.startClientY) / hourHeight) * 60
-    const snappedDelta = snapToInterval(rawDeltaMinutes, CALENDAR_SNAP_MINUTES)
-    const origDuration = state.origEnd - state.origStart
-
-    if (state.mode === 'move') {
-      const targetStart = snapToInterval(state.origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
-      const nextStart = clampNumber(targetStart, 0, CALENDAR_MAX_DAY_MINUTES - origDuration)
-      const nextEnd = Math.min(CALENDAR_MAX_DAY_MINUTES, nextStart + origDuration)
-      const nextDate = resolveDateAtClientX(clientX, state.origDate)
-      return { nextDate, nextStart, nextEnd }
-    }
-
-    if (state.mode === 'resize-bottom') {
-      const targetEnd = snapToInterval(state.origEnd + snappedDelta, CALENDAR_SNAP_MINUTES)
-      const nextEnd = clampNumber(
-        targetEnd,
-        state.origStart + CALENDAR_MIN_DURATION_MINUTES,
-        CALENDAR_MAX_DAY_MINUTES,
-      )
-      return { nextDate: state.origDate, nextStart: state.origStart, nextEnd }
-    }
-
-    const targetStart = snapToInterval(state.origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
-    const nextStart = clampNumber(
-      targetStart,
-      0,
-      state.origEnd - CALENDAR_MIN_DURATION_MINUTES,
-    )
-    return { nextDate: state.origDate, nextStart, nextEnd: state.origEnd }
-  }
 
   const startEventGesture = (
     pointerEvent: ReactPointerEvent<HTMLElement>,
@@ -570,17 +548,21 @@ export function MultiDayTimeline({
     if (!pointerEvent.isPrimary || isPinching()) return
     pointerEvent.stopPropagation()
 
+    clearEmptyHoldTimer()
+    emptySelRef.current = null
+
     const origStart = timeToMinutes(event.startTime)
     const origEnd = timeToMinutes(event.endTime)
-    const isAlreadySelected = selectedEventId === event.id
     const isResize = mode === 'resize-top' || mode === 'resize-bottom'
-    const isTouchUnselectedMove =
-      pointerEvent.pointerType !== 'mouse' && mode === 'move' && !isAlreadySelected
+    const isTouchBody = pointerEvent.pointerType !== 'mouse' && mode === 'move'
+    const targetEl = pointerEvent.currentTarget
 
     const initial: ActiveMultiDragState = {
       event,
       mode,
       pointerId: pointerEvent.pointerId,
+      pointerType: pointerEvent.pointerType,
+      targetEl,
       startClientX: pointerEvent.clientX,
       startClientY: pointerEvent.clientY,
       origDate: event.date,
@@ -590,24 +572,26 @@ export function MultiDayTimeline({
       previewStart: origStart,
       previewEnd: origEnd,
       isDragging: false,
-      readyToDrag: !isTouchUnselectedMove,
+      readyToDrag: !isTouchBody,
+      movedBeforeActivation: false,
     }
 
     clearHoldTimer()
     dragRef.current = initial
-    setDragState(initial)
 
-    const targetEl = pointerEvent.currentTarget
-    if (!isTouchUnselectedMove) {
-      if (isResize || (pointerEvent.pointerType !== 'mouse' && isAlreadySelected)) {
-        lockScroll()
-      }
+    if (isResize) {
+      setMode('event-resize')
+      lockScroll()
+      setDragState({ ...initial, isDragging: true })
       try {
         targetEl.setPointerCapture(pointerEvent.pointerId)
       } catch {
         // Ignorar si no soporta capture
       }
-    } else {
+      return
+    }
+
+    if (isTouchBody) {
       const pointerId = pointerEvent.pointerId
       holdTimerRef.current = window.setTimeout(() => {
         const current = dragRef.current
@@ -623,14 +607,14 @@ export function MultiDayTimeline({
         dragRef.current = activated
         setDragState(activated)
         if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-          navigator.vibrate(10)
+          navigator.vibrate(12)
         }
         try {
           targetEl.setPointerCapture(pointerId)
         } catch {
           // Ignorar si ya se liberó
         }
-      }, UNSELECTED_TOUCH_HOLD_MS)
+      }, CALENDAR_EVENT_HOLD_MS)
     }
   }
 
@@ -650,28 +634,47 @@ export function MultiDayTimeline({
 
     if (!current.readyToDrag) {
       if (dist >= CALENDAR_MOVE_CANCEL_PX) {
+        current.movedBeforeActivation = true
         clearHoldTimer()
         dragRef.current = null
-        setDragState(null)
       }
       return
     }
 
-    if (!current.isDragging && dist < CALENDAR_DRAG_THRESHOLD_PX) {
+    const isResize = current.mode === 'resize-top' || current.mode === 'resize-bottom'
+    const threshold = isResize ? CALENDAR_RESIZE_THRESHOLD_PX : CALENDAR_DRAG_THRESHOLD_PX
+
+    if (!current.isDragging && dist < threshold) {
       return
     }
 
     if (!current.isDragging) {
       lockScroll()
-      setMode(current.mode === 'move' ? 'event-drag' : 'event-resize')
+      setMode(isResize ? 'event-resize' : 'event-drag')
       onSelectEvent(current.event.id)
+      try {
+        current.targetEl.setPointerCapture(current.pointerId)
+      } catch {
+        // Ignorar si ya está capturado
+      }
     }
 
-    const { nextDate, nextStart, nextEnd } = computeNextPosition(
-      current,
-      pointerEvent.clientX,
-      pointerEvent.clientY,
+    if (isResize && Math.abs(pointerEvent.clientY - current.startClientY) < threshold) {
+      return
+    }
+
+    const { nextStart, nextEnd } = computeEventDragRange(
+      current.mode,
+      current.origStart,
+      current.origEnd,
+      pointerEvent.clientY - current.startClientY,
+      hourHeight,
     )
+    const nextDate =
+      current.mode === 'move'
+        ? resolveDateAtClientX(pointerEvent.clientX, current.origDate)
+        : current.origDate
+
     if (
       current.isDragging &&
       current.previewDate === nextDate &&
@@ -706,8 +709,8 @@ export function MultiDayTimeline({
     }
 
     try {
-      if (pointerEvent.currentTarget.hasPointerCapture(pointerEvent.pointerId)) {
-        pointerEvent.currentTarget.releasePointerCapture(pointerEvent.pointerId)
+      if (current.targetEl.hasPointerCapture(pointerEvent.pointerId)) {
+        current.targetEl.releasePointerCapture(pointerEvent.pointerId)
       }
     } catch {
       // Ignorar si ya no está capturado
@@ -715,11 +718,16 @@ export function MultiDayTimeline({
 
     if (cancelled) return
 
-    if (current.isDragging) {
-      suppressClickRef.current = true
-      window.setTimeout(() => {
-        suppressClickRef.current = false
-      }, 90)
+    const isResize = current.mode === 'resize-top' || current.mode === 'resize-bottom'
+
+    if (!isResize && !current.isDragging && !current.movedBeforeActivation) {
+      suppressClickUntilRef.current = Date.now() + 260
+      onSelectEvent(current.event.id)
+      return
+    }
+
+    if (current.isDragging || isResize) {
+      suppressClickUntilRef.current = Date.now() + 260
 
       if (
         current.previewDate !== current.origDate ||
@@ -839,6 +847,7 @@ export function MultiDayTimeline({
                 key={day.dateKey}
                 data-day-col-date={day.dateKey}
                 className={`cal-multiday-col${isToday ? ' is-today' : ''}`}
+                onContextMenu={(e) => e.preventDefault()}
                 onPointerDown={(e) => handleColPointerDown(e, day.dateKey)}
                 onPointerMove={handleColPointerMove}
                 onPointerUp={(e) => finishColPointer(e, false)}
@@ -879,7 +888,7 @@ export function MultiDayTimeline({
                 {dayEntries.map((entry) => {
                   const topPx = (entry.startMin / 60) * hourHeight
                   const rawHeightPx = ((entry.endMin - entry.startMin) / 60) * hourHeight
-                  const minPx = hourHeight < 46 ? 20 : 28
+                  const minPx = hourHeight < 46 ? 20 : 26
                   const heightPx = Math.min(
                     Math.max(rawHeightPx - 2, minPx),
                     Math.max(minPx, totalHeightPx - topPx),
@@ -917,31 +926,37 @@ export function MultiDayTimeline({
                           onOpenTask(task)
                         }}
                       >
-                        <div className="cal-task-block-row">
-                          <button
-                            type="button"
-                            className={`cal-task-check${entry.completed ? ' done' : ''}`}
-                            aria-label={`Marcar tarea: ${entry.title}`}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onToggleTask(task)
-                            }}
-                          >
-                            {entry.completed ? '✓' : ''}
-                          </button>
-                          <span className={`cal-event-title${entry.completed ? ' done' : ''}`}>
-                            {entry.title}
-                          </span>
+                        <div className="cal-event-body">
+                          <div className="cal-task-block-row">
+                            <button
+                              type="button"
+                              className={`cal-task-check${entry.completed ? ' done' : ''}`}
+                              aria-label={`Marcar tarea: ${entry.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onToggleTask(task)
+                              }}
+                            >
+                              {entry.completed ? '✓' : ''}
+                            </button>
+                            <span className={`cal-event-title${entry.completed ? ' done' : ''}`}>
+                              {entry.title}
+                            </span>
+                          </div>
+                          {!isCompactBlock && (
+                            <span className="cal-event-time">{entry.timeLabel}</span>
+                          )}
                         </div>
-                        {!isCompactBlock && (
-                          <span className="cal-event-time">{entry.timeLabel}</span>
-                        )}
                       </div>
                     )
                   }
 
                   const evt = entry.event!
                   const isSelected = selectedEventId === evt.id
+                  const isDraggingBodyThis = entry.dragMode === 'move'
+                  const isResizingThis =
+                    entry.dragMode === 'resize-top' || entry.dragMode === 'resize-bottom'
+
                   return (
                     <div
                       key={evt.id}
@@ -950,13 +965,14 @@ export function MultiDayTimeline({
                       role="button"
                       tabIndex={0}
                       aria-selected={isSelected}
-                      aria-label={`${evt.title}, ${entry.timeLabel}. Toca para seleccionar o arrastra para mover.`}
+                      aria-label={`${evt.title}, ${entry.timeLabel}. Toca para seleccionar o mantén presionado para mover.`}
                       className={[
                         'cal-event-block',
                         'cal-event-block--multi',
                         isCompactBlock ? 'cal-event-block--compact' : '',
                         isSelected ? 'cal-event-block--selected' : '',
-                        entry.isDragging ? 'cal-event-block--dragging' : '',
+                        isDraggingBodyThis ? 'cal-event-block--dragging' : '',
+                        isResizingThis ? 'cal-event-block--resizing' : '',
                       ]
                         .filter(Boolean)
                         .join(' ')}
@@ -969,13 +985,14 @@ export function MultiDayTimeline({
                           '--event-color': entry.color,
                         } as CSSProperties
                       }
+                      onContextMenu={(e) => e.preventDefault()}
                       onPointerDown={(e) => startEventGesture(e, evt, 'move')}
                       onPointerMove={handleEventPointerMove}
                       onPointerUp={(e) => finishEventGesture(e, false)}
                       onPointerCancel={(e) => finishEventGesture(e, true)}
                       onClick={(e) => {
                         e.stopPropagation()
-                        if (suppressClickRef.current) return
+                        if (Date.now() < suppressClickUntilRef.current) return
                         onSelectEvent(evt.id)
                       }}
                       onDoubleClick={(e) => {
@@ -993,38 +1010,54 @@ export function MultiDayTimeline({
                         }
                       }}
                     >
-                      <div
-                        className="cal-resize-handle cal-resize-handle--top"
-                        aria-label={`Ajustar inicio de ${evt.title}`}
-                        onPointerDown={(e) => startEventGesture(e, evt, 'resize-top')}
-                        onPointerMove={handleEventPointerMove}
-                        onPointerUp={(e) => finishEventGesture(e, false)}
-                        onPointerCancel={(e) => finishEventGesture(e, true)}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="cal-resize-grip" aria-hidden="true" />
-                      </div>
-
-                      {entry.isDragging && (
-                        <div className="cal-drag-pill" aria-live="polite">
-                          {entry.timeLabel}
+                      {isSelected && !isDraggingBodyThis && (
+                        <div
+                          data-resize-handle="true"
+                          className={`cal-resize-handle cal-resize-handle--top${
+                            entry.dragMode === 'resize-top' ? ' is-active' : ''
+                          }`}
+                          aria-label={`Ajustar inicio de ${evt.title}`}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onPointerDown={(e) => startEventGesture(e, evt, 'resize-top')}
+                          onPointerMove={handleEventPointerMove}
+                          onPointerUp={(e) => finishEventGesture(e, false)}
+                          onPointerCancel={(e) => finishEventGesture(e, true)}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span className="cal-resize-knob" aria-hidden="true" />
                         </div>
                       )}
 
-                      <span className="cal-event-title">{evt.title}</span>
-                      {!isCompactBlock && <span className="cal-event-time">{entry.timeLabel}</span>}
+                      {(isDraggingBodyThis || isResizingThis) && (
+                        <div className="cal-drag-pill" aria-live="polite">
+                          {entry.timeLabel} · {entry.durationLabel}
+                        </div>
+                      )}
 
-                      <div
-                        className="cal-resize-handle cal-resize-handle--bottom"
-                        aria-label={`Ajustar fin de ${evt.title}`}
-                        onPointerDown={(e) => startEventGesture(e, evt, 'resize-bottom')}
-                        onPointerMove={handleEventPointerMove}
-                        onPointerUp={(e) => finishEventGesture(e, false)}
-                        onPointerCancel={(e) => finishEventGesture(e, true)}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="cal-resize-grip" aria-hidden="true" />
+                      <div className="cal-event-body">
+                        <span className="cal-event-title">{evt.title}</span>
+                        {!isCompactBlock && (
+                          <span className="cal-event-time">{entry.timeLabel}</span>
+                        )}
                       </div>
+
+                      {isSelected && !isDraggingBodyThis && (
+                        <div
+                          data-resize-handle="true"
+                          className={`cal-resize-handle cal-resize-handle--bottom${
+                            entry.dragMode === 'resize-bottom' ? ' is-active' : ''
+                          }`}
+                          aria-label={`Ajustar fin de ${evt.title}`}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onPointerDown={(e) => startEventGesture(e, evt, 'resize-bottom')}
+                          onPointerMove={handleEventPointerMove}
+                          onPointerUp={(e) => finishEventGesture(e, false)}
+                          onPointerCancel={(e) => finishEventGesture(e, true)}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span className="cal-resize-knob" aria-hidden="true" />
+                        </div>
+                      )}
                     </div>
                   )
                 })}

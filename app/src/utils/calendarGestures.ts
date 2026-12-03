@@ -22,8 +22,10 @@ export const CALENDAR_MIN_DURATION_MINUTES = 15
 export const CALENDAR_DEFAULT_SELECTION_MINUTES = 30
 export const CALENDAR_MAX_DAY_MINUTES = 23 * 60 + 59
 export const CALENDAR_LONG_PRESS_MS = 400
+export const CALENDAR_EVENT_HOLD_MS = 360
 export const CALENDAR_MOVE_CANCEL_PX = 8
 export const CALENDAR_DRAG_THRESHOLD_PX = 6
+export const CALENDAR_RESIZE_THRESHOLD_PX = 4
 
 export const MIN_HOUR_HEIGHT = 40
 export const MAX_HOUR_HEIGHT = 128
@@ -133,6 +135,48 @@ export function formatSelectionDuration(startMin: number, endMin: number): strin
   const mins = diff % 60
   if (mins === 0) return `${hours} h`
   return `${hours} h ${mins} min`
+}
+
+/**
+ * Calcula el rango horario al mover o redimensionar un evento existente
+ * con saltos estrictos de 15 min, duración mínima de 15 min y límites [00:00, 23:59].
+ */
+export function computeEventDragRange(
+  mode: 'move' | 'resize-top' | 'resize-bottom',
+  origStart: number,
+  origEnd: number,
+  deltaY: number,
+  hourHeight: number,
+): { nextStart: number; nextEnd: number } {
+  const safeHourHeight = Math.max(1, hourHeight)
+  const rawDeltaMinutes = (deltaY / safeHourHeight) * 60
+  const snappedDelta = snapToInterval(rawDeltaMinutes, CALENDAR_SNAP_MINUTES)
+  const origDuration = Math.max(CALENDAR_MIN_DURATION_MINUTES, origEnd - origStart)
+
+  if (mode === 'move') {
+    const targetStart = snapToInterval(origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
+    const nextStart = clampNumber(targetStart, 0, CALENDAR_MAX_DAY_MINUTES - origDuration)
+    const nextEnd = Math.min(CALENDAR_MAX_DAY_MINUTES, nextStart + origDuration)
+    return { nextStart, nextEnd }
+  }
+
+  if (mode === 'resize-bottom') {
+    const targetEnd = snapToInterval(origEnd + snappedDelta, CALENDAR_SNAP_MINUTES)
+    const nextEnd = clampNumber(
+      targetEnd,
+      origStart + CALENDAR_MIN_DURATION_MINUTES,
+      CALENDAR_MAX_DAY_MINUTES,
+    )
+    return { nextStart: origStart, nextEnd }
+  }
+
+  const targetStart = snapToInterval(origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
+  const nextStart = clampNumber(
+    targetStart,
+    0,
+    origEnd - CALENDAR_MIN_DURATION_MINUTES,
+  )
+  return { nextStart, nextEnd: origEnd }
 }
 
 // ============================================================================

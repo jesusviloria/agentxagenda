@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import { EventTimeline } from '../components/calendar/EventTimeline'
+import { SelectedEventBar } from '../components/calendar/SelectedEventBar'
 import { Card } from '../components/ui/Card'
 import { PageHeader } from '../components/ui/PageHeader'
 import { DEFAULT_CALENDAR_ID } from '../data/calendars'
@@ -33,11 +34,16 @@ interface TodayPageProps {
   calendars: CalendarCategory[]
   calendarColorMap: Record<string, string>
   habits: HabitItem[]
+  selectedEventId: string | null
+  onSelectEvent: (eventId: string | null) => void
   onToggleTask: (task: TaskDisplayItem) => void
   onOpenTaskDetail: (task: TaskDisplayItem) => void
   onCreateTaskForToday: () => void
   onCreateEventAt: (dateKey: string, suggestedHour?: number) => void
-  onEditEvent: (event: CalendarEventItem) => void
+  onOpenEventDetail: (event: CalendarEventItem) => void
+  onEditEventForm: (event: CalendarEventItem) => void
+  onDuplicateEvent: (event: CalendarEventItem) => CalendarEventItem
+  onDeleteEvent: (id: string) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
   onOpenCalendarOnDate: (dateKey: string) => void
   onToggleHabit: (habitId: number) => void
@@ -66,11 +72,16 @@ export function TodayPage({
   calendars,
   calendarColorMap,
   habits,
+  selectedEventId,
+  onSelectEvent,
   onToggleTask,
   onOpenTaskDetail,
   onCreateTaskForToday,
   onCreateEventAt,
-  onEditEvent,
+  onOpenEventDetail,
+  onEditEventForm,
+  onDuplicateEvent,
+  onDeleteEvent,
   onUpdateEvent,
   onOpenCalendarOnDate,
   onToggleHabit,
@@ -94,6 +105,11 @@ export function TodayPage({
         visibleCalendarIds.has(event.calendarId ?? DEFAULT_CALENDAR_ID),
       ),
     [events, visibleCalendarIds],
+  )
+
+  const selectedEvent = useMemo(
+    () => (selectedEventId ? (visibleEvents.find((e) => e.id === selectedEventId) ?? null) : null),
+    [selectedEventId, visibleEvents],
   )
 
   const expandedTasks = useMemo(
@@ -191,7 +207,9 @@ export function TodayPage({
                 now={now}
                 showNowLine
                 compact
-                onOpenEventDetail={onEditEvent}
+                selectedEventId={selectedEventId}
+                onSelectEvent={onSelectEvent}
+                onOpenEventDetail={onOpenEventDetail}
                 onUpdateEvent={onUpdateEvent}
                 onOpenTask={onOpenTaskDetail}
                 onToggleTask={onToggleTask}
@@ -315,6 +333,21 @@ export function TodayPage({
       <p className="task-meta demo-footnote">
         Tus tareas se sincronizan con Supabase cuando tienes sesión activa y siguen disponibles sin conexión. Proyectos y Hábitos aún usan datos de prueba.
       </p>
+
+      {selectedEvent && (
+        <SelectedEventBar
+          key={selectedEvent.id}
+          event={selectedEvent}
+          calendarColorMap={calendarColorMap}
+          onOpenDetail={onOpenEventDetail}
+          onEdit={onEditEventForm}
+          onDuplicate={(evt) => {
+            onDuplicateEvent(evt)
+          }}
+          onDelete={onDeleteEvent}
+          onClear={() => onSelectEvent(null)}
+        />
+      )}
     </>
   )
 }

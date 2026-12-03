@@ -54,13 +54,15 @@ interface CalendarPageProps {
   defaultReminderMinutes: number | null
   now: BogotaNow
   selectedDate: string
+  selectedEventId: string | null
+  onSelectEvent: (eventId: string | null) => void
   onSelectDate: (dateKey: string) => void
   onCreateEvent: (dateKey: string, suggestedHour?: number) => void
   onSaveNewEvent: (input: CalendarEventInput) => void
   onCreateTaskOnDate: (dateKey: string) => void
   onOpenEventDetail: (event: CalendarEventItem) => void
   onEditEventForm: (event: CalendarEventItem) => void
-  onDuplicateEvent: (event: CalendarEventItem) => void
+  onDuplicateEvent: (event: CalendarEventItem) => CalendarEventItem
   onDeleteEvent: (id: string) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
   onOpenTaskDetail: (task: TaskDisplayItem) => void
@@ -90,6 +92,8 @@ export function CalendarPage({
   defaultReminderMinutes,
   now,
   selectedDate,
+  selectedEventId,
+  onSelectEvent,
   onSelectDate,
   onCreateEvent,
   onSaveNewEvent,
@@ -108,7 +112,6 @@ export function CalendarPage({
   const [hourHeight, setHourHeight] = useState<number>(() =>
     clampHourHeight(agendaStorage.loadCalendarZoom(DEFAULT_HOUR_HEIGHT)),
   )
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
   const [provisionalSelection, setProvisionalSelection] =
     useState<CalendarProvisionalSelection | null>(null)
   const [composerSessionId, setComposerSessionId] = useState(0)
@@ -507,7 +510,7 @@ export function CalendarPage({
   }, [isTimelineView, applyZoomAnchored])
 
   const handleNavigateStep = (direction: -1 | 1, large: boolean = false) => {
-    setSelectedEventId(null)
+    onSelectEvent(null)
     setProvisionalSelection(null)
     setIsComposerOpen(false)
     if (viewMode === 'year') {
@@ -534,23 +537,26 @@ export function CalendarPage({
   }
 
   const handleGoToday = () => {
-    setSelectedEventId(null)
+    onSelectEvent(null)
     onSelectDate(now.dateKey)
   }
 
   const handleSwitchView = (nextMode: CalendarViewMode) => {
-    setSelectedEventId(null)
+    onSelectEvent(null)
     setProvisionalSelection(null)
     setIsComposerOpen(false)
     setViewMode(nextMode)
   }
 
-  const handleSelectionComplete = useCallback((selection: CalendarProvisionalSelection) => {
-    setSelectedEventId(null)
-    setProvisionalSelection(selection)
-    setComposerSessionId((id) => id + 1)
-    setIsComposerOpen(true)
-  }, [])
+  const handleSelectionComplete = useCallback(
+    (selection: CalendarProvisionalSelection) => {
+      onSelectEvent(null)
+      setProvisionalSelection(selection)
+      setComposerSessionId((id) => id + 1)
+      setIsComposerOpen(true)
+    },
+    [onSelectEvent],
+  )
 
   const handleCancelComposer = useCallback(() => {
     setIsComposerOpen(false)
@@ -717,7 +723,7 @@ export function CalendarPage({
                       className={`cal-day${isSelected ? ' selected' : ''}${isToday ? ' is-today' : ''}`}
                       aria-pressed={isSelected}
                       onClick={() => {
-                        setSelectedEventId(null)
+                        onSelectEvent(null)
                         onSelectDate(day.dateKey)
                       }}
                     >
@@ -804,7 +810,7 @@ export function CalendarPage({
               provisionalSelection={provisionalSelection}
               gestureModeRef={gestureModeRef}
               registerCancelSubGestures={registerCancelSubGestures}
-              onSelectEvent={setSelectedEventId}
+              onSelectEvent={onSelectEvent}
               onSelectionChange={setProvisionalSelection}
               onSelectionComplete={handleSelectionComplete}
               onOpenEventDetail={onOpenEventDetail}
@@ -830,11 +836,11 @@ export function CalendarPage({
               gestureModeRef={gestureModeRef}
               registerCancelSubGestures={registerCancelSubGestures}
               onSelectDate={(dateKey) => {
-                setSelectedEventId(null)
+                onSelectEvent(null)
                 onSelectDate(dateKey)
                 setViewMode('day')
               }}
-              onSelectEvent={setSelectedEventId}
+              onSelectEvent={onSelectEvent}
               onSelectionChange={setProvisionalSelection}
               onSelectionComplete={handleSelectionComplete}
               onOpenEventDetail={onOpenEventDetail}
@@ -890,9 +896,11 @@ export function CalendarPage({
           calendarColorMap={calendarColorMap}
           onOpenDetail={onOpenEventDetail}
           onEdit={onEditEventForm}
-          onDuplicate={onDuplicateEvent}
+          onDuplicate={(evt) => {
+            onDuplicateEvent(evt)
+          }}
           onDelete={onDeleteEvent}
-          onClear={() => setSelectedEventId(null)}
+          onClear={() => onSelectEvent(null)}
         />
       )}
 

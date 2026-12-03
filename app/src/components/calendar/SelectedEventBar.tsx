@@ -30,6 +30,8 @@ export function SelectedEventBar({
       className="cal-selected-bar"
       role="region"
       aria-label={`Evento seleccionado: ${event.title}`}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
     >
       <div className="cal-selected-bar-info">
         <span

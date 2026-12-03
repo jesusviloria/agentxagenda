@@ -130,6 +130,7 @@ export function App() {
   const [isCaptureOpen, setIsCaptureOpen] = useState(false)
   const [isCalendarManagerOpen, setIsCalendarManagerOpen] = useState(false)
   const [detailEventId, setDetailEventId] = useState<string | null>(null)
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
 
   const detailEvent = useMemo(
     () => (detailEventId ? (events.find((e) => e.id === detailEventId) ?? null) : null),
@@ -271,6 +272,7 @@ export function App() {
     if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) {
       activeEl.blur()
     }
+    setSelectedEventId(null)
     setTaskScreen(null)
     setActivePage(page)
     window.scrollTo({ top: 0, behavior: 'auto' })
@@ -395,16 +397,20 @@ export function App() {
     })
   }
 
-  const openDuplicateEvent = (event: CalendarEventItem) => {
+  const duplicateEventImmediately = (event: CalendarEventItem): CalendarEventItem => {
     setDetailEventId(null)
-    setEventModal({
-      isOpen: true,
-      event: null,
-      duplicateFrom: event,
-      defaultDate: event.date,
-      defaultStartTime: event.startTime,
-      defaultEndTime: event.endTime,
+    const copy = addEvent({
+      title: event.title,
+      date: event.date,
+      startTime: event.startTime,
+      endTime: event.endTime,
+      calendarId: event.calendarId,
+      reminderMinutesBefore: event.reminderMinutesBefore ?? null,
+      notes: event.notes,
     })
+    setSelectedCalendarDate(copy.date)
+    setSelectedEventId(copy.id)
+    return copy
   }
 
   const handleSaveEvent = (input: CalendarEventInput) => {
@@ -547,11 +553,19 @@ export function App() {
                 calendars={calendars}
                 calendarColorMap={calendarColorMap}
                 habits={habits}
+                selectedEventId={selectedEventId}
+                onSelectEvent={setSelectedEventId}
                 onToggleTask={toggleTask}
                 onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'today')}
                 onCreateTaskForToday={() => openCreateTaskScreen(now.dateKey, 'alta', 'today')}
                 onCreateEventAt={openCreateEvent}
-                onEditEvent={openEventDetail}
+                onOpenEventDetail={openEventDetail}
+                onEditEventForm={openEditEvent}
+                onDuplicateEvent={duplicateEventImmediately}
+                onDeleteEvent={(id) => {
+                  deleteEvent(id)
+                  setSelectedEventId((curr) => (curr === id ? null : curr))
+                }}
                 onUpdateEvent={updateEvent}
                 onOpenCalendarOnDate={handleOpenCalendarOnDate}
                 onToggleHabit={handleToggleHabit}
@@ -601,6 +615,8 @@ export function App() {
                 defaultReminderMinutes={notificationPrefs.defaultEventLeadMinutes}
                 now={now}
                 selectedDate={selectedCalendarDate}
+                selectedEventId={selectedEventId}
+                onSelectEvent={setSelectedEventId}
                 onSelectDate={setSelectedCalendarDate}
                 onCreateEvent={openCreateEvent}
                 onSaveNewEvent={(input) => {
@@ -612,8 +628,11 @@ export function App() {
                 }
                 onOpenEventDetail={openEventDetail}
                 onEditEventForm={openEditEvent}
-                onDuplicateEvent={openDuplicateEvent}
-                onDeleteEvent={deleteEvent}
+                onDuplicateEvent={duplicateEventImmediately}
+                onDeleteEvent={(id) => {
+                  deleteEvent(id)
+                  setSelectedEventId((curr) => (curr === id ? null : curr))
+                }}
                 onUpdateEvent={updateEvent}
                 onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'calendar')}
                 onToggleTask={toggleTask}
@@ -672,8 +691,11 @@ export function App() {
         calendars={calendars}
         onClose={() => setDetailEventId(null)}
         onEdit={openEditEvent}
-        onDuplicate={openDuplicateEvent}
-        onDelete={deleteEvent}
+        onDuplicate={duplicateEventImmediately}
+        onDelete={(id) => {
+          deleteEvent(id)
+          setSelectedEventId((curr) => (curr === id ? null : curr))
+        }}
       />
 
       <EventModal

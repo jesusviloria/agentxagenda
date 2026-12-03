@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent } from 'react'
 import { DEFAULT_CALENDAR_ID, REMINDER_LEAD_OPTIONS } from '../../data/calendars'
 import type { CalendarCategory, CalendarEventInput } from '../../types/agenda'
@@ -23,6 +23,19 @@ interface ViewportBox {
   width: number
   height: number
   offsetTop: number
+  isKeyboardOpen: boolean
+}
+
+function readViewportBox(): ViewportBox {
+  if (typeof window === 'undefined') {
+    return { width: 1024, height: 768, offsetTop: 0, isKeyboardOpen: false }
+  }
+  const vv = window.visualViewport
+  const width = Math.round(vv?.width ?? window.innerWidth)
+  const height = Math.round(vv?.height ?? window.innerHeight)
+  const offsetTop = Math.round(vv?.offsetTop ?? 0)
+  const isKeyboardOpen = Boolean(vv && window.innerHeight - vv.height > 120)
+  return { width, height, offsetTop, isKeyboardOpen }
 }
 
 export function FloatingEventComposer({
@@ -50,23 +63,22 @@ export function FloatingEventComposer({
     return isPast ? null : defaultReminderMinutes
   })
   const [error, setError] = useState('')
-  const [viewport, setViewport] = useState<ViewportBox>(() => ({
-    width: typeof window !== 'undefined' ? window.innerWidth : 1024,
-    height: typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 768,
-    offsetTop: typeof window !== 'undefined' ? (window.visualViewport?.offsetTop ?? 0) : 0,
-  }))
+  const [viewport, setViewport] = useState<ViewportBox>(() => readViewportBox())
+  const [measuredHeight, setMeasuredHeight] = useState(410)
 
   const panelRef = useRef<HTMLDivElement | null>(null)
   const titleInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
-    // Solo enfocar automáticamente en escritorio; en móvil dejamos que el usuario abra el teclado sin saltos bruscos
     if (typeof window !== 'undefined' && window.matchMedia('(pointer: fine)').matches) {
       titleInputRef.current?.focus()
     }
   }, [])
 
   useEffect(() => {
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -76,25 +88,32 @@ export function FloatingEventComposer({
 
     const vv = window.visualViewport
     const syncViewport = () => {
-      setViewport({
-        width: Math.round(vv?.width ?? window.innerWidth),
-        height: Math.round(vv?.height ?? window.innerHeight),
-        offsetTop: Math.round(vv?.offsetTop ?? 0),
-      })
+      setViewport(readViewportBox())
     }
 
+    syncViewport()
     window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('resize', syncViewport)
     vv?.addEventListener('resize', syncViewport)
     vv?.addEventListener('scroll', syncViewport)
 
     return () => {
+      document.body.style.overflow = previousOverflow
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('resize', syncViewport)
       vv?.removeEventListener('resize', syncViewport)
       vv?.removeEventListener('scroll', syncViewport)
     }
   }, [onCancel])
+
+  useLayoutEffect(() => {
+    const el = panelRef.current
+    if (!el) return
+    const h = Math.round(el.getBoundingClientRect().height)
+    if (h > 0 && Math.abs(h - measuredHeight) > 4) {
+      setMeasuredHeight(h)
+    }
+  }, [error, measuredHeight, viewport.width])
 
   const selectedCalendar =
     calendars.find((c) => c.id === calendarId) ?? calendars[0] ?? null
@@ -169,16 +188,18 @@ export function FloatingEventComposer({
   }
 
   const isMobile = viewport.width <= 640
-  const desktopCardWidth = Math.min(352, viewport.width - 24)
-  const desktopEstimatedHeight = 368
 
-  const panelStyle: CSSProperties = isMobile
-    ? {
-        top: `${viewport.offsetTop + Math.max(10, viewport.height - Math.min(viewport.height - 20, 420))}px`,
-        maxHeight: `${Math.max(240, viewport.height - 20)}px`,
-      }
+  const backdropStyle: CSSProperties = {
+    '--vv-height': `${viewport.height}px`,
+    '--vv-offset-top': `${viewport.offsetTop}px`,
+  } as CSSProperties
+
+  const desktopCardWidth = Math.min(368, Math.max(280, viewport.width - 24))
+  const desktopPanelStyle: CSSProperties | undefined = isMobile
+    ? undefined
     : (() => {
         const margin = 12
+        const effectiveHeight = Math.min(measuredHeight, viewport.height - margin * 2)
         const preferredLeft =
           selection.anchorClientX + 18 + desktopCardWidth <= viewport.width - margin
             ? selection.anchorClientX + 18
@@ -190,7 +211,7 @@ export function FloatingEventComposer({
         const preferredTop = selection.anchorClientY - 56
         const top = Math.max(
           margin,
-          Math.min(viewport.height - desktopEstimatedHeight - margin, preferredTop),
+          Math.min(viewport.height - effectiveHeight - margin, preferredTop),
         )
         return {
           left: `${Math.round(left)}px`,
@@ -202,9 +223,12 @@ export function FloatingEventComposer({
 
   return (
     <div
-      className="floating-composer-backdrop"
+      className={`floating-composer-backdrop${
+        isMobile ? ' floating-composer-backdrop--mobile' : ''
+      }${viewport.isKeyboardOpen ? ' is-keyboard-open' : ''}`}
+      style={backdropStyle}
       role="presentation"
-      onMouseDown={(event) => {
+      onPointerDown={(event) => {
         if (event.target === event.currentTarget) {
           onCancel()
         }
@@ -213,10 +237,11 @@ export function FloatingEventComposer({
       <div
         ref={panelRef}
         className={`floating-composer${isMobile ? ' floating-composer--mobile' : ''}`}
-        style={panelStyle}
+        style={desktopPanelStyle}
         role="dialog"
         aria-modal="true"
         aria-label="Nuevo evento seleccionado"
+        onPointerDown={(event) => event.stopPropagation()}
       >
         <div className="floating-composer-head">
           <div className="floating-composer-summary">
@@ -246,96 +271,98 @@ export function FloatingEventComposer({
         </div>
 
         <form className="floating-composer-form" onSubmit={handleSubmit}>
-          <div className="field floating-composer-field">
-            <label htmlFor="floating-event-title">Nombre del evento</label>
-            <input
-              ref={titleInputRef}
-              id="floating-event-title"
-              type="text"
-              value={title}
-              onChange={(event) => {
-                setTitle(event.target.value)
-                if (error) setError('')
-              }}
-              placeholder="Ej. Reunión, enfoque, entrenamiento…"
-              autoComplete="off"
-            />
-          </div>
-
-          <div className="floating-composer-grid">
+          <div className="floating-composer-body">
             <div className="field floating-composer-field">
-              <label htmlFor="floating-event-calendar">Calendario</label>
+              <label htmlFor="floating-event-title">Nombre del evento</label>
+              <input
+                ref={titleInputRef}
+                id="floating-event-title"
+                type="text"
+                value={title}
+                onChange={(event) => {
+                  setTitle(event.target.value)
+                  if (error) setError('')
+                }}
+                placeholder="Ej. Reunión, enfoque, entrenamiento…"
+                autoComplete="off"
+              />
+            </div>
+
+            <div className="floating-composer-grid floating-composer-grid--stack-mobile">
+              <div className="field floating-composer-field">
+                <label htmlFor="floating-event-calendar">Calendario</label>
+                <select
+                  id="floating-event-calendar"
+                  value={calendarId}
+                  onChange={(event) => setCalendarId(event.target.value)}
+                >
+                  {calendars.map((cal) => (
+                    <option key={cal.id} value={cal.id}>
+                      {cal.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field floating-composer-field">
+                <label htmlFor="floating-event-date">Fecha</label>
+                <input
+                  id="floating-event-date"
+                  type="date"
+                  value={date}
+                  onChange={(event) => handleDateChange(event.target.value)}
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="floating-composer-grid floating-composer-grid--times">
+              <div className="field floating-composer-field">
+                <label htmlFor="floating-event-start">Inicio</label>
+                <input
+                  id="floating-event-start"
+                  type="time"
+                  value={startTime}
+                  onChange={(event) => handleStartChange(event.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="field floating-composer-field">
+                <label htmlFor="floating-event-end">Fin</label>
+                <input
+                  id="floating-event-end"
+                  type="time"
+                  value={endTime}
+                  onChange={(event) => handleEndChange(event.target.value)}
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="field floating-composer-field">
+              <label htmlFor="floating-event-reminder">Recordatorio</label>
               <select
-                id="floating-event-calendar"
-                value={calendarId}
-                onChange={(event) => setCalendarId(event.target.value)}
+                id="floating-event-reminder"
+                value={reminderMinutesBefore === null ? '' : String(reminderMinutesBefore)}
+                onChange={(event) =>
+                  setReminderMinutesBefore(
+                    event.target.value === '' ? null : Number(event.target.value),
+                  )
+                }
               >
-                {calendars.map((cal) => (
-                  <option key={cal.id} value={cal.id}>
-                    {cal.name}
+                {REMINDER_LEAD_OPTIONS.map((opt) => (
+                  <option key={opt.label} value={opt.value === null ? '' : String(opt.value)}>
+                    {opt.label}
                   </option>
                 ))}
               </select>
             </div>
 
-            <div className="field floating-composer-field">
-              <label htmlFor="floating-event-date">Fecha</label>
-              <input
-                id="floating-event-date"
-                type="date"
-                value={date}
-                onChange={(event) => handleDateChange(event.target.value)}
-                required
-              />
-            </div>
+            {error && <p className="form-error">{error}</p>}
           </div>
 
-          <div className="floating-composer-grid">
-            <div className="field floating-composer-field">
-              <label htmlFor="floating-event-start">Inicio</label>
-              <input
-                id="floating-event-start"
-                type="time"
-                value={startTime}
-                onChange={(event) => handleStartChange(event.target.value)}
-                required
-              />
-            </div>
-
-            <div className="field floating-composer-field">
-              <label htmlFor="floating-event-end">Fin</label>
-              <input
-                id="floating-event-end"
-                type="time"
-                value={endTime}
-                onChange={(event) => handleEndChange(event.target.value)}
-                required
-              />
-            </div>
-          </div>
-
-          <div className="field floating-composer-field">
-            <label htmlFor="floating-event-reminder">Recordatorio</label>
-            <select
-              id="floating-event-reminder"
-              value={reminderMinutesBefore === null ? '' : String(reminderMinutesBefore)}
-              onChange={(event) =>
-                setReminderMinutesBefore(
-                  event.target.value === '' ? null : Number(event.target.value),
-                )
-              }
-            >
-              {REMINDER_LEAD_OPTIONS.map((opt) => (
-                <option key={opt.label} value={opt.value === null ? '' : String(opt.value)}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {error && <p className="form-error">{error}</p>}
-
-          <div className="floating-composer-actions">
+          <div className="floating-composer-footer">
             <button type="button" className="secondary" onClick={onCancel}>
               Cancelar
             </button>
