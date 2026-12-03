@@ -266,8 +266,14 @@ export function App() {
   }, [])
 
   const handleSelectPage = (page: PageId) => {
+    // Cerrar teclado virtual residual y restablecer desplazamiento al cambiar de sección
+    const activeEl = document.activeElement as HTMLElement | null
+    if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) {
+      activeEl.blur()
+    }
     setTaskScreen(null)
     setActivePage(page)
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
   const handleUpdateNotificationPrefs = (next: NotificationPreferences) => {
@@ -592,14 +598,22 @@ export function App() {
                 tasks={tasks}
                 calendars={calendars}
                 calendarColorMap={calendarColorMap}
+                defaultReminderMinutes={notificationPrefs.defaultEventLeadMinutes}
                 now={now}
                 selectedDate={selectedCalendarDate}
                 onSelectDate={setSelectedCalendarDate}
                 onCreateEvent={openCreateEvent}
+                onSaveNewEvent={(input) => {
+                  addEvent(input)
+                  setSelectedCalendarDate(input.date)
+                }}
                 onCreateTaskOnDate={(dateKey) =>
                   openCreateTaskScreen(dateKey, 'media', 'calendar')
                 }
-                onEditEvent={openEventDetail}
+                onOpenEventDetail={openEventDetail}
+                onEditEventForm={openEditEvent}
+                onDuplicateEvent={openDuplicateEvent}
+                onDeleteEvent={deleteEvent}
                 onUpdateEvent={updateEvent}
                 onOpenTaskDetail={(task) => openTaskDetailScreen(task, 'calendar')}
                 onToggleTask={toggleTask}

@@ -1,11 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, MutableRefObject, PointerEvent as ReactPointerEvent } from 'react'
 import { DEFAULT_CALENDAR_ID } from '../../data/calendars'
 import type {
   CalendarEventInput,
   CalendarEventItem,
   TaskDisplayItem,
 } from '../../types/agenda'
+import {
+  acquireCalendarScrollLock,
+  CALENDAR_DRAG_THRESHOLD_PX,
+  CALENDAR_LONG_PRESS_MS,
+  CALENDAR_MAX_DAY_MINUTES,
+  CALENDAR_MIN_DURATION_MINUTES,
+  CALENDAR_MOVE_CANCEL_PX,
+  CALENDAR_SNAP_MINUTES,
+  clampNumber,
+  computeSelectionRange,
+  formatSelectionDuration,
+} from '../../utils/calendarGestures'
+import type {
+  CalendarGestureMode,
+  CalendarProvisionalSelection,
+} from '../../utils/calendarGestures'
 import type { BogotaNow } from '../../utils/dateTime'
 import {
   addDays,
@@ -18,13 +34,14 @@ import {
   timeToMinutes,
 } from '../../utils/dateTime'
 
-type InteractionMode = 'move' | 'resize-top' | 'resize-bottom'
+type EventDragMode = 'move' | 'resize-top' | 'resize-bottom'
 
 interface ActiveDragState {
   event: CalendarEventItem
-  mode: InteractionMode
+  mode: EventDragMode
   pointerId: number
   pointerType: string
+  startClientX: number
   startClientY: number
   origStart: number
   origEnd: number
@@ -32,6 +49,17 @@ interface ActiveDragState {
   previewEnd: number
   isDragging: boolean
   readyToDrag: boolean
+}
+
+interface PendingEmptySelection {
+  pointerId: number
+  targetEl: HTMLElement
+  dateKey: string
+  anchorMin: number
+  startClientX: number
+  startClientY: number
+  activated: boolean
+  hasMoved: boolean
 }
 
 type TimelineEntry =
@@ -74,23 +102,21 @@ interface EventTimelineProps {
   now: BogotaNow
   showNowLine: boolean
   compact?: boolean
-  onCreateEventAt: (dateKey: string, suggestedHour: number) => void
-  onEditEvent: (event: CalendarEventItem) => void
+  selectedEventId?: string | null
+  provisionalSelection?: CalendarProvisionalSelection | null
+  gestureModeRef?: MutableRefObject<CalendarGestureMode>
+  registerCancelSubGestures?: (cancelFn: (() => void) | null) => void
+  onSelectEvent?: (eventId: string | null) => void
+  onSelectionChange?: (selection: CalendarProvisionalSelection | null) => void
+  onSelectionComplete?: (selection: CalendarProvisionalSelection) => void
+  onOpenEventDetail: (event: CalendarEventItem) => void
   onUpdateEvent: (id: string, input: CalendarEventInput) => void
   onOpenTask?: (task: TaskDisplayItem) => void
   onToggleTask?: (task: TaskDisplayItem) => void
 }
 
-const SNAP_MINUTES = 15
-const MIN_DURATION_MINUTES = 15
 const TASK_SLOT_DURATION_MINUTES = 30
-const MAX_DAY_MINUTES = 23 * 60 + 59
-const DRAG_THRESHOLD_PX = 6
-const TOUCH_HOLD_MS = 200
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value))
-}
+const UNSELECTED_TOUCH_HOLD_MS = 320
 
 function layoutWindowEntries(items: TimelineEntry[]): PositionedEntry[] {
   const sorted = [...items].sort(
@@ -146,8 +172,14 @@ export function EventTimeline({
   now,
   showNowLine,
   compact = false,
-  onCreateEventAt,
-  onEditEvent,
+  selectedEventId = null,
+  provisionalSelection = null,
+  gestureModeRef,
+  registerCancelSubGestures,
+  onSelectEvent,
+  onSelectionChange,
+  onSelectionComplete,
+  onOpenEventDetail,
   onUpdateEvent,
   onOpenTask,
   onToggleTask,
@@ -155,34 +187,111 @@ export function EventTimeline({
   const [dragState, setDragState] = useState<ActiveDragState | null>(null)
   const dragRef = useRef<ActiveDragState | null>(null)
   const holdTimerRef = useRef<number | null>(null)
+
+  const emptySelRef = useRef<PendingEmptySelection | null>(null)
+  const emptyHoldTimerRef = useRef<number | null>(null)
+  const latestSelectionRef = useRef<CalendarProvisionalSelection | null>(null)
+
+  const scrollUnlockRef = useRef<(() => void) | null>(null)
   const suppressClickRef = useRef(false)
+  const gridColRef = useRef<HTMLDivElement | null>(null)
 
   const windowSpanMinutes = Math.max(60, windowEndMinutes - windowStartMinutes)
   const totalHeightPx = (windowSpanMinutes / 60) * hourHeight
 
-  const clearHoldTimer = () => {
+  const setMode = useCallback(
+    (mode: CalendarGestureMode) => {
+      if (gestureModeRef) {
+        gestureModeRef.current = mode
+      }
+    },
+    [gestureModeRef],
+  )
+
+  const isPinching = useCallback(
+    () => gestureModeRef?.current === 'pinching',
+    [gestureModeRef],
+  )
+
+  const releaseScrollLock = useCallback(() => {
+    if (scrollUnlockRef.current) {
+      scrollUnlockRef.current()
+      scrollUnlockRef.current = null
+    }
+  }, [])
+
+  const lockScroll = useCallback(() => {
+    if (!scrollUnlockRef.current) {
+      scrollUnlockRef.current = acquireCalendarScrollLock()
+    }
+  }, [])
+
+  const clearHoldTimer = useCallback(() => {
     if (holdTimerRef.current !== null) {
       window.clearTimeout(holdTimerRef.current)
       holdTimerRef.current = null
     }
-  }
-
-  useEffect(() => {
-    return () => clearHoldTimer()
   }, [])
 
-  useEffect(() => {
-    if (!dragState?.isDragging) return
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        clearHoldTimer()
+  const clearEmptyHoldTimer = useCallback(() => {
+    if (emptyHoldTimerRef.current !== null) {
+      window.clearTimeout(emptyHoldTimerRef.current)
+      emptyHoldTimerRef.current = null
+    }
+  }, [])
+
+  const cancelAllActiveGestures = useCallback(
+    (preserveCompletedSelection = false) => {
+      clearHoldTimer()
+      clearEmptyHoldTimer()
+      releaseScrollLock()
+
+      if (dragRef.current) {
         dragRef.current = null
         setDragState(null)
+      }
+
+      if (emptySelRef.current) {
+        const prev = emptySelRef.current
+        emptySelRef.current = null
+        try {
+          if (prev.targetEl.hasPointerCapture(prev.pointerId)) {
+            prev.targetEl.releasePointerCapture(prev.pointerId)
+          }
+        } catch {
+          // Ignorar si el puntero ya se liberó
+        }
+        if (prev.activated && !preserveCompletedSelection) {
+          latestSelectionRef.current = null
+          onSelectionChange?.(null)
+        }
+      }
+
+      if (gestureModeRef && gestureModeRef.current !== 'pinching') {
+        gestureModeRef.current = 'idle'
+      }
+    },
+    [clearHoldTimer, clearEmptyHoldTimer, releaseScrollLock, onSelectionChange, gestureModeRef],
+  )
+
+  useEffect(() => {
+    registerCancelSubGestures?.(() => cancelAllActiveGestures(false))
+    return () => {
+      registerCancelSubGestures?.(null)
+      cancelAllActiveGestures(false)
+    }
+  }, [registerCancelSubGestures, cancelAllActiveGestures])
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        cancelAllActiveGestures(false)
+        onSelectEvent?.(null)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [dragState?.isDragging])
+  }, [cancelAllActiveGestures, onSelectEvent])
 
   const hourLines = useMemo(() => {
     const firstFullHour = Math.ceil(windowStartMinutes / 60)
@@ -253,7 +362,7 @@ export function EventTimeline({
       if (dayDelta < -1 || dayDelta > 1) continue
 
       const taskStart = timeToMinutes(task.dueTime)
-      const taskEnd = Math.min(MAX_DAY_MINUTES, taskStart + TASK_SLOT_DURATION_MINUTES)
+      const taskEnd = Math.min(CALENDAR_MAX_DAY_MINUTES, taskStart + TASK_SLOT_DURATION_MINUTES)
       const realStartRel = dayDelta * 1440 + taskStart
       const realEndRel = dayDelta * 1440 + taskEnd
 
@@ -283,60 +392,253 @@ export function EventTimeline({
   const nowTopPx = ((nowRelativeMinutes - windowStartMinutes) / 60) * hourHeight
   const nowTimeLabel = formatTime12h(minutesToTime(now.totalMinutes))
 
+  const resolveDateAndMinuteAtClientY = (clientY: number): { dateKey: string; minuteInDay: number } => {
+    const col = gridColRef.current
+    if (!col) return { dateKey: baseDate, minuteInDay: 9 * 60 }
+    const rect = col.getBoundingClientRect()
+    const offsetY = clampNumber(clientY - rect.top, 0, totalHeightPx)
+    const relativeMinutes = windowStartMinutes + (offsetY / hourHeight) * 60
+    const dayOffset = Math.floor(relativeMinutes / 1440)
+    const minuteInDay = ((Math.round(relativeMinutes) % 1440) + 1440) % 1440
+    return {
+      dateKey: dayOffset === 0 ? baseDate : addDays(baseDate, dayOffset),
+      minuteInDay,
+    }
+  }
+
+  // ============================================================================
+  // FASE 2: Selección de nuevo evento por presión prolongada en espacio vacío
+  // ============================================================================
+
+  const handleGridPointerDown = (pointerEvent: ReactPointerEvent<HTMLDivElement>) => {
+    if (pointerEvent.pointerType === 'mouse' && pointerEvent.button !== 0) return
+    if (!pointerEvent.isPrimary) return
+    if (isPinching()) return
+
+    const target = pointerEvent.target as HTMLElement
+    if (target.closest('[data-event-block="true"]')) return
+
+    // Limpiar cualquier selección previa de evento en toque sobre espacio vacío
+    if (selectedEventId) {
+      onSelectEvent?.(null)
+    }
+
+    // Si hay un compositor flotante abierto, no iniciar una nueva selección hasta cerrarlo
+    if (provisionalSelection && !provisionalSelection.isActiveDrag) {
+      return
+    }
+
+    if (!onSelectionChange || !onSelectionComplete) return
+
+    clearEmptyHoldTimer()
+    const { dateKey, minuteInDay } = resolveDateAndMinuteAtClientY(pointerEvent.clientY)
+    const targetEl = pointerEvent.currentTarget
+
+    emptySelRef.current = {
+      pointerId: pointerEvent.pointerId,
+      targetEl,
+      dateKey,
+      anchorMin: minuteInDay,
+      startClientX: pointerEvent.clientX,
+      startClientY: pointerEvent.clientY,
+      activated: false,
+      hasMoved: false,
+    }
+
+    const pointerId = pointerEvent.pointerId
+    emptyHoldTimerRef.current = window.setTimeout(() => {
+      const pending = emptySelRef.current
+      if (!pending || pending.pointerId !== pointerId || isPinching()) return
+
+      pending.activated = true
+      setMode('event-selection')
+      lockScroll()
+
+      try {
+        pending.targetEl.setPointerCapture(pointerId)
+      } catch {
+        // iOS Safari puede no soportar capture en algunos casos; el touchmove global mantiene el bloqueo
+      }
+
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(12)
+      }
+
+      const range = computeSelectionRange(pending.anchorMin, pending.anchorMin, false)
+      const initialSelection: CalendarProvisionalSelection = {
+        dateKey: pending.dateKey,
+        startMin: range.startMin,
+        endMin: range.endMin,
+        anchorClientX: pending.startClientX,
+        anchorClientY: pending.startClientY,
+        isActiveDrag: true,
+      }
+      latestSelectionRef.current = initialSelection
+      onSelectionChange(initialSelection)
+    }, CALENDAR_LONG_PRESS_MS)
+  }
+
+  const handleGridPointerMove = (pointerEvent: ReactPointerEvent<HTMLDivElement>) => {
+    const pending = emptySelRef.current
+    if (!pending || pending.pointerId !== pointerEvent.pointerId) return
+
+    if (isPinching()) {
+      cancelAllActiveGestures(false)
+      return
+    }
+
+    const dist = Math.hypot(
+      pointerEvent.clientX - pending.startClientX,
+      pointerEvent.clientY - pending.startClientY,
+    )
+
+    // Antes de activarse `event-selection`, un desplazamiento normal cancela el temporizador y permite scroll
+    if (!pending.activated) {
+      if (dist >= CALENDAR_MOVE_CANCEL_PX) {
+        clearEmptyHoldTimer()
+        emptySelRef.current = null
+      }
+      return
+    }
+
+    if (dist >= CALENDAR_DRAG_THRESHOLD_PX) {
+      pending.hasMoved = true
+    }
+
+    const { minuteInDay } = resolveDateAndMinuteAtClientY(pointerEvent.clientY)
+    const range = computeSelectionRange(pending.anchorMin, minuteInDay, pending.hasMoved)
+    const prev = latestSelectionRef.current
+    if (prev && prev.startMin === range.startMin && prev.endMin === range.endMin) {
+      return
+    }
+
+    const updated: CalendarProvisionalSelection = {
+      dateKey: pending.dateKey,
+      startMin: range.startMin,
+      endMin: range.endMin,
+      anchorClientX: pointerEvent.clientX,
+      anchorClientY: pointerEvent.clientY,
+      isActiveDrag: true,
+    }
+    latestSelectionRef.current = updated
+    onSelectionChange?.(updated)
+  }
+
+  const finishGridPointer = (
+    pointerEvent: ReactPointerEvent<HTMLDivElement>,
+    cancelled: boolean,
+  ) => {
+    const pending = emptySelRef.current
+    if (!pending || pending.pointerId !== pointerEvent.pointerId) return
+
+    clearEmptyHoldTimer()
+    emptySelRef.current = null
+    releaseScrollLock()
+
+    try {
+      if (pending.targetEl.hasPointerCapture(pointerEvent.pointerId)) {
+        pending.targetEl.releasePointerCapture(pointerEvent.pointerId)
+      }
+    } catch {
+      // Ignorar si ya fue liberado
+    }
+
+    if (gestureModeRef?.current === 'event-selection') {
+      setMode('idle')
+    }
+
+    if (!pending.activated) {
+      // Toque corto sobre espacio vacío: NO crea evento
+      return
+    }
+
+    if (cancelled) {
+      latestSelectionRef.current = null
+      onSelectionChange?.(null)
+      return
+    }
+
+    const finalized = latestSelectionRef.current
+    if (finalized) {
+      const committed: CalendarProvisionalSelection = {
+        ...finalized,
+        anchorClientX: pointerEvent.clientX || finalized.anchorClientX,
+        anchorClientY: pointerEvent.clientY || finalized.anchorClientY,
+        isActiveDrag: false,
+      }
+      latestSelectionRef.current = committed
+      onSelectionChange?.(committed)
+      onSelectionComplete?.(committed)
+    }
+  }
+
+  // ============================================================================
+  // FASE 3: Interacción con eventos existentes (Selección -> Mover / Redimensionar)
+  // ============================================================================
+
   const computeNextTimes = (
     state: ActiveDragState,
     clientY: number,
   ): { nextStart: number; nextEnd: number } => {
     const rawDeltaMinutes = ((clientY - state.startClientY) / hourHeight) * 60
-    const snappedDelta = snapToInterval(rawDeltaMinutes, SNAP_MINUTES)
+    const snappedDelta = snapToInterval(rawDeltaMinutes, CALENDAR_SNAP_MINUTES)
     const origDuration = state.origEnd - state.origStart
 
     if (state.mode === 'move') {
-      const targetStart = snapToInterval(state.origStart + snappedDelta, SNAP_MINUTES)
-      const nextStart = clamp(targetStart, 0, MAX_DAY_MINUTES - origDuration)
-      const nextEnd = Math.min(MAX_DAY_MINUTES, nextStart + origDuration)
+      const targetStart = snapToInterval(state.origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
+      const nextStart = clampNumber(targetStart, 0, CALENDAR_MAX_DAY_MINUTES - origDuration)
+      const nextEnd = Math.min(CALENDAR_MAX_DAY_MINUTES, nextStart + origDuration)
       return { nextStart, nextEnd }
     }
 
     if (state.mode === 'resize-bottom') {
-      const targetEnd = snapToInterval(state.origEnd + snappedDelta, SNAP_MINUTES)
-      const nextEnd = clamp(
+      const targetEnd = snapToInterval(state.origEnd + snappedDelta, CALENDAR_SNAP_MINUTES)
+      const nextEnd = clampNumber(
         targetEnd,
-        state.origStart + MIN_DURATION_MINUTES,
-        MAX_DAY_MINUTES,
+        state.origStart + CALENDAR_MIN_DURATION_MINUTES,
+        CALENDAR_MAX_DAY_MINUTES,
       )
       return { nextStart: state.origStart, nextEnd }
     }
 
-    const targetStart = snapToInterval(state.origStart + snappedDelta, SNAP_MINUTES)
-    const nextStart = clamp(targetStart, 0, state.origEnd - MIN_DURATION_MINUTES)
+    const targetStart = snapToInterval(state.origStart + snappedDelta, CALENDAR_SNAP_MINUTES)
+    const nextStart = clampNumber(
+      targetStart,
+      0,
+      state.origEnd - CALENDAR_MIN_DURATION_MINUTES,
+    )
     return { nextStart, nextEnd: state.origEnd }
   }
 
-  const startGesture = (
+  const startEventGesture = (
     pointerEvent: ReactPointerEvent<HTMLElement>,
     event: CalendarEventItem,
-    mode: InteractionMode,
+    mode: EventDragMode,
   ) => {
     if (pointerEvent.pointerType === 'mouse' && pointerEvent.button !== 0) return
+    if (!pointerEvent.isPrimary || isPinching()) return
     pointerEvent.stopPropagation()
 
     const origStart = timeToMinutes(event.startTime)
     const origEnd = timeToMinutes(event.endTime)
-    const isTouchBodyMove = pointerEvent.pointerType !== 'mouse' && mode === 'move'
+    const isAlreadySelected = selectedEventId === event.id
+    const isResize = mode === 'resize-top' || mode === 'resize-bottom'
+    const isTouchUnselectedMove =
+      pointerEvent.pointerType !== 'mouse' && mode === 'move' && !isAlreadySelected
 
     const initial: ActiveDragState = {
       event,
       mode,
       pointerId: pointerEvent.pointerId,
       pointerType: pointerEvent.pointerType,
+      startClientX: pointerEvent.clientX,
       startClientY: pointerEvent.clientY,
       origStart,
       origEnd,
       previewStart: origStart,
       previewEnd: origEnd,
       isDragging: false,
-      readyToDrag: !isTouchBodyMove,
+      readyToDrag: !isTouchUnselectedMove,
     }
 
     clearHoldTimer()
@@ -344,12 +646,24 @@ export function EventTimeline({
     setDragState(initial)
 
     const targetEl = pointerEvent.currentTarget
-    if (!isTouchBodyMove) {
-      targetEl.setPointerCapture(pointerEvent.pointerId)
+    if (!isTouchUnselectedMove) {
+      if (isResize || (pointerEvent.pointerType !== 'mouse' && isAlreadySelected)) {
+        lockScroll()
+      }
+      try {
+        targetEl.setPointerCapture(pointerEvent.pointerId)
+      } catch {
+        // Ignorar si no soporta capture
+      }
     } else {
+      // En táctil sobre evento NO seleccionado: toque breve solo selecciona; mantener presionado activa arrastre
+      const pointerId = pointerEvent.pointerId
       holdTimerRef.current = window.setTimeout(() => {
         const current = dragRef.current
-        if (!current || current.pointerId !== pointerEvent.pointerId) return
+        if (!current || current.pointerId !== pointerId || isPinching()) return
+        onSelectEvent?.(event.id)
+        setMode('event-drag')
+        lockScroll()
         const activated: ActiveDragState = {
           ...current,
           readyToDrag: true,
@@ -357,23 +671,34 @@ export function EventTimeline({
         }
         dragRef.current = activated
         setDragState(activated)
-        try {
-          targetEl.setPointerCapture(pointerEvent.pointerId)
-        } catch {
-          // Ignorar si el puntero ya se liberó
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(10)
         }
-      }, TOUCH_HOLD_MS)
+        try {
+          targetEl.setPointerCapture(pointerId)
+        } catch {
+          // Ignorar si ya se liberó
+        }
+      }, UNSELECTED_TOUCH_HOLD_MS)
     }
   }
 
-  const handlePointerMove = (pointerEvent: ReactPointerEvent<HTMLElement>) => {
+  const handleEventPointerMove = (pointerEvent: ReactPointerEvent<HTMLElement>) => {
     const current = dragRef.current
     if (!current || current.pointerId !== pointerEvent.pointerId) return
 
-    const movedPx = Math.abs(pointerEvent.clientY - current.startClientY)
+    if (isPinching()) {
+      cancelAllActiveGestures(false)
+      return
+    }
+
+    const movedPx = Math.hypot(
+      pointerEvent.clientX - current.startClientX,
+      pointerEvent.clientY - current.startClientY,
+    )
 
     if (!current.readyToDrag) {
-      if (movedPx > 8) {
+      if (movedPx >= CALENDAR_MOVE_CANCEL_PX) {
         clearHoldTimer()
         dragRef.current = null
         setDragState(null)
@@ -381,8 +706,14 @@ export function EventTimeline({
       return
     }
 
-    if (!current.isDragging && movedPx < DRAG_THRESHOLD_PX) {
+    if (!current.isDragging && movedPx < CALENDAR_DRAG_THRESHOLD_PX) {
       return
+    }
+
+    if (!current.isDragging) {
+      lockScroll()
+      setMode(current.mode === 'move' ? 'event-drag' : 'event-resize')
+      onSelectEvent?.(current.event.id)
     }
 
     const { nextStart, nextEnd } = computeNextTimes(current, pointerEvent.clientY)
@@ -404,13 +735,21 @@ export function EventTimeline({
     setDragState(updated)
   }
 
-  const finishGesture = (pointerEvent: ReactPointerEvent<HTMLElement>, cancelled = false) => {
+  const finishEventGesture = (pointerEvent: ReactPointerEvent<HTMLElement>, cancelled = false) => {
     const current = dragRef.current
     if (!current || current.pointerId !== pointerEvent.pointerId) return
 
     clearHoldTimer()
+    releaseScrollLock()
     dragRef.current = null
     setDragState(null)
+
+    if (
+      gestureModeRef &&
+      (gestureModeRef.current === 'event-drag' || gestureModeRef.current === 'event-resize')
+    ) {
+      setMode('idle')
+    }
 
     try {
       if (pointerEvent.currentTarget.hasPointerCapture(pointerEvent.pointerId)) {
@@ -426,7 +765,7 @@ export function EventTimeline({
       suppressClickRef.current = true
       window.setTimeout(() => {
         suppressClickRef.current = false
-      }, 60)
+      }, 90)
 
       if (
         current.previewStart !== current.origStart ||
@@ -445,21 +784,32 @@ export function EventTimeline({
     }
   }
 
-  const handleGridClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (suppressClickRef.current) return
-    const target = event.target as HTMLElement
-    if (target.closest('[data-event-block="true"]')) return
+  // Cálculo del bloque provisional visible en esta línea de tiempo (si corresponde a esta fecha)
+  const provisionalBlockGeometry = useMemo(() => {
+    if (!provisionalSelection) return null
+    const dayDelta = diffDays(baseDate, provisionalSelection.dateKey)
+    if (dayDelta < -1 || dayDelta > 1) return null
 
-    const rect = event.currentTarget.getBoundingClientRect()
-    const offsetY = Math.max(0, event.clientY - rect.top)
-    const clickedRelativeMinutes = windowStartMinutes + (offsetY / hourHeight) * 60
-    const dayOffset = Math.floor(clickedRelativeMinutes / 1440)
-    const minuteInDay = ((Math.floor(clickedRelativeMinutes) % 1440) + 1440) % 1440
-    const targetDate = dayOffset === 0 ? baseDate : addDays(baseDate, dayOffset)
-    const targetHour = Math.floor(minuteInDay / 60)
+    const realStartRel = dayDelta * 1440 + provisionalSelection.startMin
+    const realEndRel = dayDelta * 1440 + provisionalSelection.endMin
+    if (realEndRel <= windowStartMinutes || realStartRel >= windowEndMinutes) return null
 
-    onCreateEventAt(targetDate, targetHour)
-  }
+    const visStart = Math.max(realStartRel, windowStartMinutes)
+    const visEnd = Math.min(realEndRel, windowEndMinutes)
+    const topPx = ((visStart - windowStartMinutes) / 60) * hourHeight
+    const heightPx = Math.max(22, ((visEnd - visStart) / 60) * hourHeight)
+
+    return {
+      topPx,
+      heightPx,
+      timeLabel: `${formatMinutes12h(provisionalSelection.startMin)} – ${formatMinutes12h(provisionalSelection.endMin)}`,
+      durationLabel: formatSelectionDuration(
+        provisionalSelection.startMin,
+        provisionalSelection.endMin,
+      ),
+      isActiveDrag: provisionalSelection.isActiveDrag,
+    }
+  }, [provisionalSelection, baseDate, windowStartMinutes, windowEndMinutes, hourHeight])
 
   return (
     <div
@@ -479,10 +829,14 @@ export function EventTimeline({
       </div>
 
       <div
+        ref={gridColRef}
         className="cal-grid-col"
         role="region"
-        aria-label="Línea de tiempo de eventos y tareas"
-        onClick={handleGridClick}
+        aria-label="Línea de tiempo de eventos y tareas. Mantén presionado un espacio vacío para crear un evento."
+        onPointerDown={handleGridPointerDown}
+        onPointerMove={handleGridPointerMove}
+        onPointerUp={(e) => finishGridPointer(e, false)}
+        onPointerCancel={(e) => finishGridPointer(e, true)}
       >
         {hourLines.map((line) => (
           <div
@@ -511,6 +865,27 @@ export function EventTimeline({
         )}
 
         <div className="cal-events-layer">
+          {provisionalBlockGeometry && (
+            <div
+              className={`cal-provisional-block${provisionalBlockGeometry.isActiveDrag ? ' is-active-drag' : ''}`}
+              style={{
+                top: `${provisionalBlockGeometry.topPx}px`,
+                height: `${provisionalBlockGeometry.heightPx}px`,
+              }}
+              aria-live="polite"
+            >
+              <div className="cal-provisional-pill">
+                {provisionalBlockGeometry.timeLabel} · {provisionalBlockGeometry.durationLabel}
+              </div>
+              <span className="cal-provisional-title">Nuevo evento</span>
+              {provisionalBlockGeometry.heightPx >= 36 && (
+                <span className="cal-provisional-sub">
+                  {provisionalBlockGeometry.timeLabel} ({provisionalBlockGeometry.durationLabel})
+                </span>
+              )}
+            </div>
+          )}
+
           {positionedEntries.map((entry) => {
             const topPx = ((entry.visibleStartRel - windowStartMinutes) / 60) * hourHeight
             const rawHeightPx = ((entry.visibleEndRel - entry.visibleStartRel) / 60) * hourHeight
@@ -583,6 +958,7 @@ export function EventTimeline({
             }
 
             const { event, clippedTop, clippedBottom } = entry
+            const isSelected = selectedEventId === event.id
             const isDraggingThis = Boolean(
               dragState?.isDragging && dragState.event.id === event.id,
             )
@@ -600,14 +976,17 @@ export function EventTimeline({
               <div
                 key={event.id}
                 data-event-block="true"
+                data-event-id={event.id}
                 role="button"
                 tabIndex={0}
-                aria-label={`${event.title}, ${displayStart} a ${displayEnd}. Toca para editar o arrastra para ajustar.`}
+                aria-selected={isSelected}
+                aria-label={`${event.title}, ${displayStart} a ${displayEnd}. Toca para seleccionar o arrastra para mover.`}
                 className={[
                   'cal-event-block',
                   isCompactBlock ? 'cal-event-block--compact' : '',
                   clippedTop ? 'cal-event-block--clipped-top' : '',
                   clippedBottom ? 'cal-event-block--clipped-bottom' : '',
+                  isSelected ? 'cal-event-block--selected' : '',
                   isDraggingThis ? 'cal-event-block--dragging' : '',
                 ]
                   .filter(Boolean)
@@ -621,19 +1000,33 @@ export function EventTimeline({
                     '--event-color': eventColor,
                   } as CSSProperties
                 }
-                onPointerDown={(e) => startGesture(e, event, 'move')}
-                onPointerMove={handlePointerMove}
-                onPointerUp={(e) => finishGesture(e, false)}
-                onPointerCancel={(e) => finishGesture(e, true)}
+                onPointerDown={(e) => startEventGesture(e, event, 'move')}
+                onPointerMove={handleEventPointerMove}
+                onPointerUp={(e) => finishEventGesture(e, false)}
+                onPointerCancel={(e) => finishEventGesture(e, true)}
                 onClick={(e) => {
                   e.stopPropagation()
                   if (suppressClickRef.current) return
-                  onEditEvent(event)
+                  if (onSelectEvent) {
+                    onSelectEvent(event.id)
+                  } else {
+                    onOpenEventDetail(event)
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  onOpenEventDetail(event)
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    onEditEvent(event)
+                    if (isSelected) {
+                      onOpenEventDetail(event)
+                    } else if (onSelectEvent) {
+                      onSelectEvent(event.id)
+                    } else {
+                      onOpenEventDetail(event)
+                    }
                   }
                 }}
               >
@@ -641,10 +1034,11 @@ export function EventTimeline({
                   <div
                     className="cal-resize-handle cal-resize-handle--top"
                     aria-label={`Ajustar hora de inicio de ${event.title}`}
-                    onPointerDown={(e) => startGesture(e, event, 'resize-top')}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={(e) => finishGesture(e, false)}
-                    onPointerCancel={(e) => finishGesture(e, true)}
+                    onPointerDown={(e) => startEventGesture(e, event, 'resize-top')}
+                    onPointerMove={handleEventPointerMove}
+                    onPointerUp={(e) => finishEventGesture(e, false)}
+                    onPointerCancel={(e) => finishEventGesture(e, true)}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     <span className="cal-resize-grip" aria-hidden="true" />
                   </div>
@@ -668,10 +1062,11 @@ export function EventTimeline({
                   <div
                     className="cal-resize-handle cal-resize-handle--bottom"
                     aria-label={`Ajustar hora de finalización de ${event.title}`}
-                    onPointerDown={(e) => startGesture(e, event, 'resize-bottom')}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={(e) => finishGesture(e, false)}
-                    onPointerCancel={(e) => finishGesture(e, true)}
+                    onPointerDown={(e) => startEventGesture(e, event, 'resize-bottom')}
+                    onPointerMove={handleEventPointerMove}
+                    onPointerUp={(e) => finishEventGesture(e, false)}
+                    onPointerCancel={(e) => finishEventGesture(e, true)}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     <span className="cal-resize-grip" aria-hidden="true" />
                   </div>

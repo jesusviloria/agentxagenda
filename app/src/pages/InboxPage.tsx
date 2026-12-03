@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Card } from '../components/ui/Card'
 import { PageHeader } from '../components/ui/PageHeader'
@@ -31,6 +31,28 @@ export function InboxPage({
   const meta = PAGE_META.inbox
   const [quickText, setQuickText] = useState('')
   const [convertedTitle, setConvertedTitle] = useState<string | null>(null)
+  const quickInputRef = useRef<HTMLInputElement | null>(null)
+
+  // Mantener estable el layout al abrir y cerrar el teclado virtual en iOS Safari
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+
+    let prevHeight = vv.height
+    const handleViewportResize = () => {
+      const nextHeight = vv.height
+      // Al cerrarse el teclado (aumento significativo de visualViewport.height), evitar desplazamientos residuales
+      if (nextHeight - prevHeight > 120 && document.activeElement !== quickInputRef.current) {
+        if (window.scrollY > 0 && window.scrollY < 160) {
+          window.scrollTo({ top: 0, behavior: 'auto' })
+        }
+      }
+      prevHeight = nextHeight
+    }
+
+    vv.addEventListener('resize', handleViewportResize)
+    return () => vv.removeEventListener('resize', handleViewportResize)
+  }, [])
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
   const visibleItems = normalizedQuery
@@ -51,7 +73,7 @@ export function InboxPage({
   }
 
   return (
-    <>
+    <div className="inbox-screen">
       <PageHeader
         title={meta.title}
         subtitle={meta.subtitle}
@@ -66,9 +88,20 @@ export function InboxPage({
       >
         <form className="capture-bar" onSubmit={handleQuickSubmit}>
           <input
+            ref={quickInputRef}
             type="text"
+            inputMode="text"
+            enterKeyHint="done"
             value={quickText}
             onChange={(event) => setQuickText(event.target.value)}
+            onFocus={() => {
+              window.setTimeout(() => {
+                quickInputRef.current?.scrollIntoView({
+                  block: 'nearest',
+                  behavior: 'smooth',
+                })
+              }, 120)
+            }}
             placeholder="Captura una idea, pendiente o recordatorio…"
             aria-label="Captura rápida en Inbox"
           />
@@ -131,6 +164,6 @@ export function InboxPage({
           </div>
         )}
       </Card>
-    </>
+    </div>
   )
 }

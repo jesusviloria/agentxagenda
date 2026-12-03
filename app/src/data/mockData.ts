@@ -6,6 +6,22 @@ import type {
   PageMeta,
 } from '../types/agenda'
 
+export const PRIMARY_NAV_ITEMS: NavItem[] = [
+  { id: 'inbox', label: 'Inbox', icon: '↳' },
+  { id: 'tasks', label: 'Tareas', icon: '☑' },
+  { id: 'calendar', label: 'Calendario', icon: '▦' },
+  { id: 'habits', label: 'Hábitos', icon: '◌' },
+  { id: 'notes', label: 'Notas', icon: '▤' },
+]
+
+export const MORE_NAV_ITEMS: NavItem[] = [
+  { id: 'today', label: 'Hoy', icon: '◷' },
+  { id: 'projects', label: 'Proyectos', icon: '▧' },
+  { id: 'finance', label: 'Finanzas', icon: '↗' },
+  { id: 'agent', label: 'AGENTX', icon: '✳' },
+  { id: 'settings', label: 'Ajustes', icon: '⚙' },
+]
+
 export const MAIN_NAV_ITEMS: NavItem[] = [
   { id: 'today', label: 'Hoy', icon: '◷' },
   { id: 'inbox', label: 'Inbox', icon: '↳' },

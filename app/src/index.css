@@ -186,6 +186,15 @@ body {
 
 #root {
   min-height: 100vh;
+  min-height: 100dvh;
+}
+
+html.cal-scroll-locked,
+html.cal-scroll-locked body {
+  overscroll-behavior-y: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 button,
@@ -206,6 +215,7 @@ button {
 .app {
   display: flex;
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .sidebar {
@@ -3056,13 +3066,449 @@ h3 {
   padding-bottom: 6px;
 }
 
+.cal-event-block--selected {
+  touch-action: none;
+  z-index: 9;
+  border-color: var(--event-color, var(--green));
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--event-color, var(--green)) 55%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.24);
+  background: color-mix(in srgb, var(--event-color, var(--green)) 24%, var(--panel));
+}
+
+.cal-event-block--selected .cal-resize-handle--top .cal-resize-grip,
+.cal-event-block--selected .cal-resize-handle--bottom .cal-resize-grip {
+  opacity: 0.92;
+  width: 32px;
+}
+
 .cal-event-block--dragging {
   cursor: grabbing;
   touch-action: none;
   z-index: 12;
   overflow: visible;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
   border-color: var(--event-color, var(--green));
+}
+
+/* Bloque provisional de selección por presión prolongada (Fase 2) */
+@keyframes calProvisionalPulse {
+  0% {
+    transform: scale(0.985);
+    opacity: 0.84;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.cal-provisional-block {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  z-index: 10;
+  pointer-events: none;
+  border-radius: 10px;
+  border: 1.5px dashed var(--green);
+  border-left: 4px solid var(--green);
+  background: color-mix(in srgb, var(--green) 22%, var(--panel));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--green) 24%, transparent),
+    0 10px 26px rgba(0, 0, 0, 0.22);
+  padding: 5px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: calProvisionalPulse 0.16s ease-out;
+}
+
+.cal-provisional-block--multi {
+  left: 2px;
+  right: 2px;
+  padding: 4px 5px;
+}
+
+.cal-provisional-block.is-active-drag {
+  border-style: solid;
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--green) 32%, transparent),
+    0 12px 30px rgba(0, 0, 0, 0.28);
+}
+
+.cal-provisional-pill {
+  position: absolute;
+  top: -28px;
+  left: 0;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 7px;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.26);
+  z-index: 16;
+}
+
+.cal-provisional-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cal-provisional-sub {
+  font-size: 11px;
+  color: var(--muted-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Barra flotante de acciones para evento seleccionado (Fase 3) */
+.cal-selected-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 26;
+  width: min(640px, calc(100vw - 28px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.34);
+  backdrop-filter: blur(12px);
+}
+
+.cal-selected-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cal-selected-bar-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cal-selected-bar-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cal-selected-bar-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cal-selected-bar-time {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cal-selected-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cal-selected-bar-btn {
+  padding: 7px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 550;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+  transition: background-color 0.14s ease;
+}
+
+.cal-selected-bar-btn:hover {
+  background: var(--soft-hover);
+}
+
+.cal-selected-bar-btn--primary {
+  background: var(--primary-bg);
+  color: var(--primary-ink);
+  border-color: transparent;
+}
+
+.cal-selected-bar-btn--primary:hover {
+  background: var(--primary-hover);
+}
+
+.cal-selected-bar-btn--danger {
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  border-color: var(--danger-line);
+}
+
+.cal-selected-bar-btn--danger:hover {
+  background: var(--danger-hover);
+}
+
+.cal-selected-bar-confirm-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger-ink);
+  margin-right: 2px;
+}
+
+.cal-selected-bar-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  color: var(--muted);
+}
+
+.cal-selected-bar-close:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+/* Compositor flotante provisional tras selección táctil (Fase 2E) */
+.floating-composer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 32;
+  background: rgba(10, 11, 10, 0.24);
+}
+
+.floating-composer {
+  position: fixed;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  padding: 16px;
+  box-shadow: var(--modal-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.floating-composer--mobile {
+  left: 10px;
+  right: 10px;
+  width: auto;
+  border-radius: 18px;
+  padding: 16px 16px calc(14px + env(safe-area-inset-bottom, 0px));
+}
+
+.floating-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.floating-composer-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.floating-composer-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.floating-composer-range {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.floating-composer-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.floating-composer-close {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+
+.floating-composer-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.floating-composer-field {
+  margin-bottom: 0;
+}
+
+.floating-composer-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.floating-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Menú Más (Popover en escritorio / Bottom Sheet en móvil — Fase 5) */
+.nav-more-anchor {
+  position: relative;
+}
+
+.nav-more-trigger {
+  position: relative;
+}
+
+.nav-more-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  margin-left: auto;
+}
+
+.more-nav-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  background: rgba(8, 9, 8, 0.32);
+}
+
+.more-nav-panel {
+  position: fixed;
+  left: 224px;
+  top: 230px;
+  width: 244px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  padding: 10px;
+  box-shadow: var(--modal-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.more-nav-handle {
+  display: none;
+}
+
+.more-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.more-nav-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.9px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.more-nav-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  color: var(--muted);
+}
+
+.more-nav-close:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.more-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.more-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 10px;
+  border-radius: 11px;
+  font-size: 13.5px;
+  color: var(--muted-strong);
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.more-nav-item:hover {
+  background: var(--nav-hover);
+  color: var(--ink);
+}
+
+.more-nav-item.active {
+  background: var(--nav-active-bg);
+  color: var(--nav-active-ink);
+  font-weight: 600;
+}
+
+.more-nav-ico {
+  width: 20px;
+  text-align: center;
+  font-size: 16px;
+  color: var(--nav-ico);
+  flex-shrink: 0;
+}
+
+.more-nav-item.active .more-nav-ico {
+  color: var(--nav-ico-active);
+}
+
+.more-nav-label {
+  flex: 1;
+}
+
+.more-nav-check {
+  font-size: 9px;
+  color: var(--green);
+}
+
+.inbox-screen {
+  min-height: 0;
 }
 
 .cal-resize-handle {
@@ -3242,19 +3688,15 @@ h3 {
     left: 0;
     right: 0;
     width: 100%;
-    height: 68px;
-    padding: 6px 8px;
+    height: calc(64px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
     background: var(--mobile-bar-bg);
     border-right: 0;
     border-top: 1px solid var(--line);
-    z-index: 15;
-    display: block;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .sidebar::-webkit-scrollbar {
-    display: none;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    overflow: visible;
   }
 
   .brand,
@@ -3263,35 +3705,110 @@ h3 {
     display: none;
   }
 
-  .nav {
-    display: flex;
-    justify-content: space-between;
+  .nav.nav--primary {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 2px;
-    min-width: max-content;
+    align-items: center;
+  }
+
+  .nav-more-anchor {
+    display: flex;
+    justify-content: center;
+    width: 100%;
   }
 
   .nav button {
     flex-direction: column;
     justify-content: center;
+    align-items: center;
     gap: 3px;
-    padding: 7px 6px;
+    padding: 6px 2px;
     margin: 0;
-    width: auto;
-    font-size: 9px;
-    min-width: 54px;
-    flex-shrink: 0;
+    width: 100%;
+    font-size: 9.5px;
+    min-width: 0;
+    border-radius: 10px;
   }
 
-  .nav-mobile-only {
-    display: flex !important;
+  .nav-item-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .nav-more-active-dot {
+    position: absolute;
+    top: 5px;
+    right: 10px;
+    margin-left: 0;
   }
 
   .ico {
     font-size: 17px;
   }
 
+  .more-nav-backdrop {
+    background: rgba(7, 8, 7, 0.52);
+    backdrop-filter: blur(2px);
+  }
+
+  .more-nav-panel {
+    left: 10px;
+    right: 10px;
+    top: auto;
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    border-radius: 20px;
+    padding: 10px 12px 14px;
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.42);
+  }
+
+  .more-nav-handle {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--line-strong);
+    margin: 0 auto 8px;
+  }
+
+  .more-nav-item {
+    padding: 12px 12px;
+    font-size: 14.5px;
+  }
+
+  .cal-selected-bar {
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    width: calc(100vw - 20px);
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .cal-selected-bar-actions {
+    width: 100%;
+    justify-content: space-between;
+    gap: 5px;
+  }
+
+  .cal-selected-bar-btn {
+    flex: 1;
+    text-align: center;
+    padding: 8px 6px;
+    font-size: 11.5px;
+  }
+
+  .cal-resize-handle--top {
+    height: 16px;
+    padding-top: 3px;
+  }
+
   .main {
-    padding: 20px 15px 95px;
+    padding: 20px 15px calc(92px + env(safe-area-inset-bottom, 0px));
   }
 
   .topbar {
@@ -3559,7 +4076,12 @@ h3 {
   .modal select,
   .field input,
   .field textarea,
-  .field select {
+  .field select,
+  .capture-bar input,
+  .floating-composer input,
+  .floating-composer select,
+  .floating-composer textarea,
+  .search {
     font-size: 16px;
   }
 
@@ -3577,5 +4099,21 @@ h3 {
 
   .top-actions {
     gap: 6px;
+  }
+}
+
+/* Garantizar >= 16px en todos los campos táctiles (evita auto-zoom de iOS Safari en Inbox y formularios) */
+@media (max-width: 768px), (pointer: coarse) {
+  .capture-bar input,
+  .search,
+  .field input,
+  .field textarea,
+  .field select,
+  .floating-composer input,
+  .floating-composer select,
+  .floating-composer textarea,
+  .td-inline-form input {
+    font-size: 16px;
+    line-height: 1.35;
   }
 }

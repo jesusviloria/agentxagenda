@@ -191,8 +191,7 @@ export function TodayPage({
                 now={now}
                 showNowLine
                 compact
-                onCreateEventAt={onCreateEventAt}
-                onEditEvent={onEditEvent}
+                onOpenEventDetail={onEditEvent}
                 onUpdateEvent={onUpdateEvent}
                 onOpenTask={onOpenTaskDetail}
                 onToggleTask={onToggleTask}
@@ -201,7 +200,7 @@ export function TodayPage({
 
             {windowEventsCount === 0 && (
               <p className="task-meta today-timeline-hint">
-                Sin eventos visibles en las próximas 3 horas. Toca cualquier franja o «＋ Evento» para agendar.
+                Sin eventos visibles en las próximas 3 horas. Usa «＋ Evento» o abre el calendario completo para agendar.
               </p>
             )}
 
