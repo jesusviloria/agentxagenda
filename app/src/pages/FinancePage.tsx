@@ -1,306 +1,922 @@
 import { useMemo, useState } from 'react'
-import type { FormEvent } from 'react'
+import {
+  AccountModalForm,
+  CreditPaymentModalForm,
+  CreditPurchaseModalForm,
+  ExpenseModalForm,
+  IncomeModalForm,
+  MovementDetailModalContent,
+  OpeningBalanceModalForm,
+  TitheSettlementModalForm,
+  TransferModalForm,
+} from '../components/finance/FinanceModals'
 import { Card } from '../components/ui/Card'
 import { Modal } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
 import { PAGE_META } from '../data/mockData'
 import {
-  computeFinanceSummary,
+  FINANCE_ACCOUNT_TYPE_LABELS,
+  isCreditAccountType,
+  isLiquidAccountType,
+  isTitheAccountType,
+  TITHE_ACCOUNT_ID,
+} from '../services/repositories/financeAccountsRepository'
+import {
+  computeFinanceReport,
   EXPENSE_CATEGORIES,
-  filterFinanceEntries,
+  filterFinanceMovements,
+  FINANCE_MOVEMENT_TYPE_LABELS,
   FINANCE_PERIOD_LABELS,
   formatCurrencyCOP,
   INCOME_CATEGORIES,
-} from '../services/repositories/financeRepository'
+  type RecordCreditPaymentInput,
+  type RecordCreditPurchaseInput,
+  type RecordExpenseInput,
+  type RecordIncomeInput,
+  type RecordTitheSettlementInput,
+  type RecordTransferInput,
+} from '../services/repositories/financeMovementsRepository'
 import type {
-  FinanceEntryInput,
-  FinanceEntryItem,
-  FinanceEntryType,
+  FinanceAccount,
+  FinanceAccountInput,
+  FinanceAccountSnapshot,
+  FinanceDashboardOverview,
+  FinanceMovementItem,
+  FinanceMovementType,
   FinancePeriod,
   ProjectItem,
+  TitheSummary,
 } from '../types/agenda'
 import type { BogotaNow } from '../utils/dateTime'
 import { formatShortDueDate } from '../utils/dateTime'
 
 interface FinancePageProps {
-  entries: FinanceEntryItem[]
+  accounts: FinanceAccountSnapshot[]
+  movements: FinanceMovementItem[]
+  titheSummary: TitheSummary
+  overview: FinanceDashboardOverview
   projects: ProjectItem[]
   now: BogotaNow
-  onAddEntry: (input: FinanceEntryInput) => FinanceEntryItem
-  onUpdateEntry: (id: string, patch: Partial<FinanceEntryInput>) => FinanceEntryItem | null
-  onDeleteEntry: (id: string) => void
+  onCreateAccount: (input: FinanceAccountInput, dateKey: string) => void
+  onUpdateAccount: (
+    id: string,
+    patch: Partial<
+      Pick<
+        FinanceAccount,
+        'name' | 'institution' | 'creditLimit' | 'allowNegative' | 'allowOverdraft'
+      >
+    >,
+  ) => void
+  onSetOpeningBalance: (accountId: string, amount: number, dateKey: string, notes?: string) => void
+  onDeleteAccount: (accountId: string) => void
+  onRecordIncome: (input: RecordIncomeInput) => void
+  onRecordExpense: (input: RecordExpenseInput) => void
+  onRecordTransfer: (input: RecordTransferInput) => void
+  onRecordTitheSettlement: (input: RecordTitheSettlementInput) => void
+  onRecordCreditPurchase: (input: RecordCreditPurchaseInput) => void
+  onRecordCreditPayment: (input: RecordCreditPaymentInput) => void
+  onReverseMovement: (movementId: string, dateKey: string, reason?: string) => void
 }
+
+type ActiveModal =
+  | { kind: 'income'; defaultAccountId?: string }
+  | { kind: 'expense'; defaultAccountId?: string }
+  | { kind: 'transfer'; defaultSourceId?: string }
+  | { kind: 'tithe_settlement' }
+  | { kind: 'credit_purchase'; defaultCardId?: string }
+  | { kind: 'credit_payment'; defaultCardId?: string }
+  | { kind: 'account_form'; editing: FinanceAccountSnapshot | null }
+  | { kind: 'opening_balance'; account: FinanceAccountSnapshot }
+  | { kind: 'movement_detail'; movementId: string }
+  | null
 
 const PERIOD_OPTIONS: FinancePeriod[] = ['this_month', 'last_30_days', 'this_year', 'all']
 
-function FinanceFormContent({
-  initialEntry,
-  defaultDate,
-  projects,
-  onClose,
-  onSave,
-}: {
-  initialEntry: FinanceEntryItem | null
-  defaultDate: string
-  projects: ProjectItem[]
-  onClose: () => void
-  onSave: (input: FinanceEntryInput) => void
-}) {
-  const [type, setType] = useState<FinanceEntryType>(initialEntry?.type ?? 'expense')
-  const [description, setDescription] = useState(initialEntry?.description ?? '')
-  const [amountRaw, setAmountRaw] = useState(
-    initialEntry ? String(initialEntry.amount) : '',
-  )
-  const [category, setCategory] = useState(
-    initialEntry?.category ??
-      (initialEntry?.type === 'income' ? INCOME_CATEGORIES[0] : EXPENSE_CATEGORIES[0]),
-  )
-  const [date, setDate] = useState(initialEntry?.date ?? defaultDate)
-  const [projectId, setProjectId] = useState<string>(initialEntry?.projectId ?? '')
-  const [notes, setNotes] = useState(initialEntry?.notes ?? '')
-  const [error, setError] = useState('')
+const MOVEMENT_TYPE_FILTERS: FinanceMovementType[] = [
+  'income',
+  'expense',
+  'transfer',
+  'credit_purchase',
+  'credit_payment',
+  'opening_balance',
+  'tithe_settlement',
+  'reversal',
+]
 
-  const categoryChoices = type === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES
-
-  const handleTypeSwitch = (nextType: FinanceEntryType) => {
-    setType(nextType)
-    const nextList = nextType === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES
-    if (!nextList.includes(category)) {
-      setCategory(nextList[0])
-    }
+function getMovementSignAndTone(m: FinanceMovementItem): {
+  prefix: string
+  toneClass: string
+} {
+  if (m.reversedByMovementId) {
+    return { prefix: '', toneClass: 'fin-val-muted' }
   }
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const cleanDesc = description.trim()
-    const parsedAmount = Number(amountRaw.replace(/[^\d.]/g, ''))
-    if (!cleanDesc) {
-      setError('Escribe una descripción para el movimiento.')
-      return
-    }
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setError('Ingresa un valor mayor que cero.')
-      return
-    }
-    if (!date) {
-      setError('Selecciona la fecha del movimiento.')
-      return
-    }
-
-    onSave({
-      type,
-      description: cleanDesc,
-      amount: parsedAmount,
-      category: category.trim() || categoryChoices[0],
-      date,
-      projectId: projectId || null,
-      notes: notes.trim() || undefined,
-    })
-    onClose()
+  switch (m.type) {
+    case 'income':
+    case 'opening_balance':
+      return { prefix: '+', toneClass: 'fin-val-income' }
+    case 'expense':
+    case 'credit_purchase':
+      return { prefix: '−', toneClass: 'fin-val-expense' }
+    case 'tithe_settlement':
+      return { prefix: '−', toneClass: 'fin-val-tithe' }
+    case 'transfer':
+    case 'credit_payment':
+    case 'reversal':
+      return { prefix: '', toneClass: 'fin-val-neutral' }
   }
-
-  return (
-    <form className="modal-form" onSubmit={handleSubmit}>
-      <div className="modal-form-body">
-        {error && <p className="form-error">{error}</p>}
-
-        <div className="field">
-          <label>Tipo de movimiento</label>
-          <div className="segmented" style={{ gridTemplateColumns: '1fr 1fr' }}>
-            <button
-              type="button"
-              className={`segmented-btn${type === 'expense' ? ' active' : ''}`}
-              onClick={() => handleTypeSwitch('expense')}
-            >
-              Gasto
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${type === 'income' ? ' active' : ''}`}
-              onClick={() => handleTypeSwitch('income')}
-            >
-              Ingreso
-            </button>
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="fin-form-desc">Descripción</label>
-          <input
-            id="fin-form-desc"
-            type="text"
-            value={description}
-            onChange={(e) => {
-              setDescription(e.target.value)
-              if (error) setError('')
-            }}
-            placeholder={
-              type === 'income'
-                ? 'Ej. Anticipo cliente, sesión fotográfica…'
-                : 'Ej. Recarga API Gemini, almuerzo, transporte…'
-            }
-            required
-          />
-        </div>
-
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="fin-form-amount">Valor (COP)</label>
-            <input
-              id="fin-form-amount"
-              type="number"
-              inputMode="decimal"
-              min="1"
-              step="any"
-              value={amountRaw}
-              onChange={(e) => {
-                setAmountRaw(e.target.value)
-                if (error) setError('')
-              }}
-              placeholder="Ej. 150000"
-              required
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="fin-form-date">Fecha</label>
-            <input
-              id="fin-form-date"
-              type="date"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </div>
-        </div>
-
-        <div className="field-row">
-          <div className="field">
-            <label htmlFor="fin-form-category">Categoría</label>
-            <select
-              id="fin-form-category"
-              value={categoryChoices.includes(category) ? category : categoryChoices[0]}
-              onChange={(e) => setCategory(e.target.value)}
-            >
-              {categoryChoices.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field">
-            <label htmlFor="fin-form-project">Proyecto (opcional)</label>
-            <select
-              id="fin-form-project"
-              value={projectId}
-              onChange={(e) => setProjectId(e.target.value)}
-            >
-              <option value="">Personal (sin proyecto)</option>
-              {projects.map((proj) => {
-                const parent = proj.parentProjectId
-                  ? projects.find((p) => p.id === proj.parentProjectId)
-                  : null
-                return (
-                  <option key={proj.id} value={proj.id}>
-                    {parent ? `${parent.name} / ${proj.name}` : proj.name}
-                  </option>
-                )
-              })}
-            </select>
-          </div>
-        </div>
-
-        <div className="field" style={{ marginBottom: 4 }}>
-          <label htmlFor="fin-form-notes">Notas (opcional)</label>
-          <textarea
-            id="fin-form-notes"
-            rows={2}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="Referencia de factura, medio de pago o detalle…"
-          />
-        </div>
-      </div>
-
-      <div className="modal-actions modal-actions--sticky">
-        <button type="button" className="secondary" onClick={onClose}>
-          Cancelar
-        </button>
-        <button type="submit" className="primary">
-          {initialEntry ? 'Guardar cambios' : 'Registrar movimiento'}
-        </button>
-      </div>
-    </form>
-  )
 }
 
 export function FinancePage({
-  entries,
+  accounts,
+  movements,
+  titheSummary,
+  overview,
   projects,
   now,
-  onAddEntry,
-  onUpdateEntry,
-  onDeleteEntry,
+  onCreateAccount,
+  onUpdateAccount,
+  onSetOpeningBalance,
+  onDeleteAccount,
+  onRecordIncome,
+  onRecordExpense,
+  onRecordTransfer,
+  onRecordTitheSettlement,
+  onRecordCreditPurchase,
+  onRecordCreditPayment,
+  onReverseMovement,
 }: FinancePageProps) {
   const meta = PAGE_META.finance
+
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null)
+  const [activeModal, setActiveModal] = useState<ActiveModal>(null)
+  const [feedback, setFeedback] = useState<string | null>(null)
+  const [confirmDeleteAccountId, setConfirmDeleteAccountId] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+
+  // Filtros del historial y reporte
   const [period, setPeriod] = useState<FinancePeriod>('this_month')
-  const [typeFilter, setTypeFilter] = useState<'all' | FinanceEntryType>('all')
+  const [accountFilter, setAccountFilter] = useState<string>('all')
+  const [typeFilter, setTypeFilter] = useState<FinanceMovementType | 'all'>('all')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [projectFilter, setProjectFilter] = useState<string>('all')
   const [dateFilter, setDateFilter] = useState<string>('')
-  const [modalState, setModalState] = useState<{
-    isOpen: boolean
-    editing: FinanceEntryItem | null
-  }>({ isOpen: false, editing: null })
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
-  const [feedback, setFeedback] = useState<string | null>(null)
 
-  const showFeedback = (msg: string) => {
-    setFeedback(msg)
-    window.setTimeout(() => {
-      setFeedback((curr) => (curr === msg ? null : curr))
-    }, 3000)
-  }
+  const liquidAccounts = useMemo(
+    () => accounts.filter((a) => isLiquidAccountType(a.type)),
+    [accounts],
+  )
+  const creditAccounts = useMemo(
+    () => accounts.filter((a) => isCreditAccountType(a.type)),
+    [accounts],
+  )
+  const titheAccount = useMemo(
+    () => accounts.find((a) => isTitheAccountType(a.type)) ?? null,
+    [accounts],
+  )
 
-  const projectMap = useMemo(() => {
+  const accountsMap = useMemo(() => {
+    const map = new Map<string, FinanceAccountSnapshot>()
+    for (const acc of accounts) map.set(acc.id, acc)
+    return map
+  }, [accounts])
+
+  const projectsMap = useMemo(() => {
     const map = new Map<string, ProjectItem>()
     for (const p of projects) map.set(p.id, p)
     return map
   }, [projects])
 
-  const availableCategories = useMemo(() => {
-    const set = new Set<string>([...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES])
-    for (const e of entries) set.add(e.category)
-    return Array.from(set)
-  }, [entries])
+  const hasLegacyUnassigned = useMemo(
+    () => movements.some((m) => m.isLegacyUnassigned),
+    [movements],
+  )
 
-  const filteredEntries = useMemo(
+  const allCategories = useMemo(() => {
+    const set = new Set<string>([...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES])
+    for (const m of movements) {
+      if (m.category) set.add(m.category)
+    }
+    return Array.from(set)
+  }, [movements])
+
+  const filteredMovements = useMemo(
     () =>
-      filterFinanceEntries(entries, {
+      filterFinanceMovements(movements, {
         period,
         todayKey: now.dateKey,
+        accountId: accountFilter,
         type: typeFilter,
         category: categoryFilter,
         projectId: projectFilter,
         dateFilter,
       }),
-    [entries, period, now.dateKey, typeFilter, categoryFilter, projectFilter, dateFilter],
+    [movements, period, now.dateKey, accountFilter, typeFilter, categoryFilter, projectFilter, dateFilter],
   )
 
-  const summary = useMemo(() => computeFinanceSummary(filteredEntries), [filteredEntries])
+  const report = useMemo(() => computeFinanceReport(filteredMovements), [filteredMovements])
 
   const hasActiveFilters =
-    typeFilter !== 'all' || categoryFilter !== 'all' || projectFilter !== 'all' || Boolean(dateFilter)
+    accountFilter !== 'all' ||
+    typeFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    projectFilter !== 'all' ||
+    Boolean(dateFilter)
 
+  const selectedAccount = useMemo(
+    () => (selectedAccountId ? (accountsMap.get(selectedAccountId) ?? null) : null),
+    [selectedAccountId, accountsMap],
+  )
+
+  const detailMovement = useMemo(() => {
+    if (activeModal?.kind !== 'movement_detail') return null
+    return movements.find((m) => m.id === activeModal.movementId) ?? null
+  }, [activeModal, movements])
+
+  const showNotice = (msg: string) => {
+    setFeedback(msg)
+    window.setTimeout(() => {
+      setFeedback((curr) => (curr === msg ? null : curr))
+    }, 3600)
+  }
+
+  const formatAccountRoute = (m: FinanceMovementItem): string => {
+    if (m.isLegacyUnassigned) return 'Histórico sin cuenta asignada'
+    const src = m.sourceAccountId ? accountsMap.get(m.sourceAccountId)?.name : null
+    const dst = m.destinationAccountId ? accountsMap.get(m.destinationAccountId)?.name : null
+    const card = m.cardAccountId ? accountsMap.get(m.cardAccountId)?.name : null
+
+    switch (m.type) {
+      case 'income':
+        return dst ? `En ${dst}` : 'Sin cuenta'
+      case 'expense':
+        return src ? `Desde ${src}` : 'Sin cuenta'
+      case 'transfer':
+        return `${src ?? 'Origen'} → ${dst ?? 'Destino'}`
+      case 'tithe_settlement':
+        return `${src ?? 'Origen'} → Diezmo`
+      case 'credit_purchase':
+        return card ? `Tarjeta ${card}` : 'Tarjeta'
+      case 'credit_payment':
+        return `${src ?? 'Origen'} → ${card ?? 'Tarjeta'}`
+      case 'opening_balance':
+        return dst ? `Apertura en ${dst}` : card ? `Deuda inicial en ${card}` : 'Saldo inicial'
+      case 'reversal':
+        if (src && dst) return `${src} → ${dst}`
+        if (card && dst) return `${card} ↔ ${dst}`
+        if (dst) return `Retorna a ${dst}`
+        if (src) return `Ajuste en ${src}`
+        if (card) return `Ajuste en ${card}`
+        return 'Reversión'
+    }
+  }
+
+  const renderMovementRow = (m: FinanceMovementItem) => {
+    const { prefix, toneClass } = getMovementSignAndTone(m)
+    const project = m.projectId ? projectsMap.get(m.projectId) : null
+    return (
+      <button
+        key={m.id}
+        type="button"
+        className={`fin-movement-row${m.reversedByMovementId ? ' is-reversed' : ''}`}
+        onClick={() => setActiveModal({ kind: 'movement_detail', movementId: m.id })}
+      >
+        <div className="fin-movement-left">
+          <div className="fin-movement-badges">
+            <span className={`fin-type-pill fin-type-pill--${m.type}`}>
+              {FINANCE_MOVEMENT_TYPE_LABELS[m.type]}
+            </span>
+            {m.type === 'income' && m.subjectToTithe && !m.reversedByMovementId && (
+              <span className="fin-type-pill fin-type-pill--tithe_badge">Diezmo 10%</span>
+            )}
+            {m.reversedByMovementId && (
+              <span className="fin-type-pill fin-type-pill--reversed">Revertido</span>
+            )}
+            {m.isLegacyUnassigned && <span className="tag">Histórico</span>}
+          </div>
+          <div className="fin-movement-title">{m.description}</div>
+          <div className="fin-movement-meta">
+            <span>{formatShortDueDate(m.date, now.dateKey)}</span>
+            <span>·</span>
+            <span>{formatAccountRoute(m)}</span>
+            {m.category && m.type !== 'transfer' && m.type !== 'opening_balance' && (
+              <>
+                <span>·</span>
+                <span>{m.category}</span>
+              </>
+            )}
+            {project && (
+              <>
+                <span>·</span>
+                <span>{project.name}</span>
+              </>
+            )}
+          </div>
+        </div>
+        <div className="fin-movement-right">
+          <strong className={`fin-entry-amount ${toneClass}`}>
+            {prefix}
+            {formatCurrencyCOP(m.amount)}
+          </strong>
+          <span className="task-meta">Detalle ›</span>
+        </div>
+      </button>
+    )
+  }
+
+  /* ==========================================================================
+     VISTA DETALLE DE CUENTA ESPECIAL DIEZMO
+     ========================================================================== */
+  const renderTitheDetail = () => (
+    <section className="mod-screen" aria-label="Detalle de Diezmo">
+      <div className="task-screen-nav">
+        <button
+          type="button"
+          className="secondary task-back-btn"
+          onClick={() => setSelectedAccountId(null)}
+        >
+          ← Volver a Finanzas
+        </button>
+        <div className="task-screen-nav-actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={titheSummary.pendingBalance <= 0}
+            onClick={() => setActiveModal({ kind: 'tithe_settlement' })}
+          >
+            ✦ Liquidar diezmo
+          </button>
+        </div>
+      </div>
+
+      {feedback && (
+        <div className="notice-bar" role="status">
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      <div className="card mod-hero-card">
+        <div className="mod-hero-head">
+          <div className="mod-hero-title-group">
+            <div className="mod-badges-row">
+              <span className="fin-type-pill fin-type-pill--tithe_settlement">
+                Obligación especial · No es dinero disponible
+              </span>
+            </div>
+            <h1 className="mod-detail-title">Diezmo</h1>
+            <p className="mod-detail-subtitle">
+              Administra tus obligaciones del 10% generadas por ingresos sujetos a diezmo y sus
+              liquidaciones totales o parciales.
+            </p>
+          </div>
+          <div className="mod-kpi-row">
+            <div className="mod-kpi-box">
+              <span className="mod-kpi-label">Generado</span>
+              <strong>{formatCurrencyCOP(titheSummary.totalGenerated)}</strong>
+            </div>
+            <div className="mod-kpi-box">
+              <span className="mod-kpi-label">Liquidado</span>
+              <strong className="fin-val-income">
+                {formatCurrencyCOP(titheSummary.totalSettled)}
+              </strong>
+            </div>
+            <div className="mod-kpi-box">
+              <span className="mod-kpi-label">Pendiente</span>
+              <strong className="fin-val-tithe">
+                {formatCurrencyCOP(titheSummary.pendingBalance)}
+              </strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid">
+        <Card
+          title="Ingresos que generaron diezmo"
+          badge={`${titheSummary.activeObligationsCount} activos`}
+        >
+          {titheSummary.obligations.length > 0 ? (
+            <div className="fin-movement-list">
+              {titheSummary.obligations.map((obl) => {
+                const acc = obl.accountId ? accountsMap.get(obl.accountId) : null
+                return (
+                  <div
+                    key={obl.id}
+                    className={`fin-tithe-row${obl.status === 'reversed' ? ' is-reversed' : ''}`}
+                  >
+                    <div className="fin-movement-left">
+                      <div className="fin-movement-badges">
+                        <span className="fin-type-pill fin-type-pill--income">10% sobre ingreso</span>
+                        {obl.status === 'reversed' && (
+                          <span className="fin-type-pill fin-type-pill--reversed">Revertido</span>
+                        )}
+                      </div>
+                      <div className="fin-movement-title">{obl.description}</div>
+                      <div className="fin-movement-meta">
+                        <span>{formatShortDueDate(obl.date, now.dateKey)}</span>
+                        {acc && (
+                          <>
+                            <span>·</span>
+                            <span>{acc.name}</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>Bruto {formatCurrencyCOP(obl.grossIncomeAmount)}</span>
+                        <span>·</span>
+                        <span>Neto 90%: {formatCurrencyCOP(obl.netIncomeAmount)}</span>
+                      </div>
+                    </div>
+                    <div className="fin-movement-right">
+                      <strong className="fin-entry-amount fin-val-tithe">
+                        +{formatCurrencyCOP(obl.titheAmount)}
+                      </strong>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="empty" style={{ padding: '24px 12px' }}>
+              <strong>Sin obligaciones generadas aún</strong>
+              Al registrar un ingreso y marcar «Sí» en diezmo, el 10% aparecerá aquí automáticamente.
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="Historial de liquidaciones"
+          badge={`${titheSummary.settlementsCount} confirmadas`}
+        >
+          {titheSummary.settlements.length > 0 ? (
+            <div className="fin-movement-list">
+              {titheSummary.settlements.map((settlement) => renderMovementRow(settlement))}
+            </div>
+          ) : (
+            <div className="empty" style={{ padding: '24px 12px' }}>
+              <strong>Aún no hay liquidaciones</strong>
+              Usa «Liquidar diezmo» para pagar total o parcialmente tu obligación pendiente.
+            </div>
+          )}
+        </Card>
+      </div>
+    </section>
+  )
+
+  /* ==========================================================================
+     VISTA DETALLE DE CUENTA LÍQUIDA O TARJETA DE CRÉDITO
+     ========================================================================== */
+  const renderAccountDetail = (account: FinanceAccountSnapshot) => {
+    const isCredit = isCreditAccountType(account.type)
+    const accountMovements = filterFinanceMovements(movements, {
+      period: 'all',
+      todayKey: now.dateKey,
+      accountId: account.id,
+    })
+
+    return (
+      <section className="mod-screen" aria-label={`Detalle de cuenta ${account.name}`}>
+        <div className="task-screen-nav">
+          <button
+            type="button"
+            className="secondary task-back-btn"
+            onClick={() => {
+              setSelectedAccountId(null)
+              setConfirmDeleteAccountId(null)
+              setDeleteError(null)
+            }}
+          >
+            ← Volver a Finanzas
+          </button>
+          <div className="task-screen-nav-actions">
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setActiveModal({ kind: 'opening_balance', account })}
+            >
+              Saldo inicial
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setActiveModal({ kind: 'account_form', editing: account })}
+            >
+              Editar cuenta
+            </button>
+            {isCredit ? (
+              <>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() =>
+                    setActiveModal({ kind: 'credit_purchase', defaultCardId: account.id })
+                  }
+                >
+                  ＋ Compra
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={account.creditUsed <= 0}
+                  onClick={() =>
+                    setActiveModal({ kind: 'credit_payment', defaultCardId: account.id })
+                  }
+                >
+                  ✓ Pagar tarjeta
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setActiveModal({ kind: 'income', defaultAccountId: account.id })}
+                >
+                  ＋ Ingreso
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setActiveModal({ kind: 'expense', defaultAccountId: account.id })}
+                >
+                  － Gasto
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setActiveModal({ kind: 'transfer', defaultSourceId: account.id })}
+                >
+                  ⇄ Transferir
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {feedback && (
+          <div className="notice-bar" role="status">
+            <span>{feedback}</span>
+          </div>
+        )}
+        {deleteError && <p className="form-error">{deleteError}</p>}
+
+        <div className="card mod-hero-card">
+          <div className="mod-hero-head">
+            <div className="mod-hero-title-group">
+              <div className="mod-badges-row">
+                <span className="tag">{FINANCE_ACCOUNT_TYPE_LABELS[account.type]}</span>
+                {account.institution && <span className="tag">{account.institution}</span>}
+                <span className="tag">{account.currency}</span>
+              </div>
+              <h1 className="mod-detail-title">{account.name}</h1>
+              <p className="mod-detail-subtitle">
+                {isCredit
+                  ? `Cupo total ${formatCurrencyCOP(account.creditLimit)} · Utilización ${account.creditUtilizationPercent}%`
+                  : `Saldo inicial registrado: ${formatCurrencyCOP(account.openingBalance)}`}
+              </p>
+            </div>
+
+            {isCredit ? (
+              <div className="mod-kpi-row">
+                <div className="mod-kpi-box">
+                  <span className="mod-kpi-label">Cupo total</span>
+                  <strong>{formatCurrencyCOP(account.creditLimit)}</strong>
+                </div>
+                <div className="mod-kpi-box">
+                  <span className="mod-kpi-label">Utilizado / Deuda</span>
+                  <strong className="fin-val-expense">
+                    {formatCurrencyCOP(account.creditUsed)}
+                  </strong>
+                </div>
+                <div className="mod-kpi-box">
+                  <span className="mod-kpi-label">Disponible</span>
+                  <strong className="fin-val-income">
+                    {formatCurrencyCOP(account.creditAvailable)}
+                  </strong>
+                </div>
+              </div>
+            ) : (
+              <div className="mod-kpi-row">
+                <div className="mod-kpi-box">
+                  <span className="mod-kpi-label">Saldo disponible</span>
+                  <strong className={account.currentBalance < 0 ? 'fin-val-expense' : 'fin-val-income'}>
+                    {formatCurrencyCOP(account.currentBalance)}
+                  </strong>
+                </div>
+                <div className="mod-kpi-box">
+                  <span className="mod-kpi-label">Movimientos</span>
+                  <strong>{accountMovements.length}</strong>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {isCredit && (
+            <div
+              className="progress"
+              aria-label={`Utilización ${account.creditUtilizationPercent}%`}
+            >
+              <span
+                style={{
+                  width: `${Math.min(100, Math.max(0, account.creditUtilizationPercent))}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+
+        <Card title={`Historial de ${account.name}`} badge={`${accountMovements.length} registros`}>
+          {accountMovements.length > 0 ? (
+            <div className="fin-movement-list">
+              {accountMovements.map((m) => renderMovementRow(m))}
+            </div>
+          ) : (
+            <div className="empty" style={{ padding: '24px 12px' }}>
+              <strong>Sin movimientos en esta cuenta</strong>
+              Registra el saldo inicial o crea un movimiento para comenzar.
+            </div>
+          )}
+        </Card>
+
+        {account.id !== TITHE_ACCOUNT_ID && (
+          <Card title="Administración de cuenta">
+            {confirmDeleteAccountId === account.id ? (
+              <div className="inline-confirm">
+                <span>¿Eliminar la cuenta «{account.name}»? (Conserva el historial existente)</span>
+                <div className="inline-confirm-actions">
+                  <button
+                    type="button"
+                    className="secondary tiny"
+                    onClick={() => {
+                      setConfirmDeleteAccountId(null)
+                      setDeleteError(null)
+                    }}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-btn tiny"
+                    onClick={() => {
+                      try {
+                        onDeleteAccount(account.id)
+                        setSelectedAccountId(null)
+                        setConfirmDeleteAccountId(null)
+                        setDeleteError(null)
+                        showNotice(`Cuenta «${account.name}» eliminada.`)
+                      } catch (err) {
+                        setDeleteError(
+                          err instanceof Error ? err.message : 'No se pudo eliminar la cuenta.',
+                        )
+                        setConfirmDeleteAccountId(null)
+                      }
+                    }}
+                  >
+                    Sí, eliminar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="fin-admin-row">
+                <p className="task-meta" style={{ margin: 0 }}>
+                  Solo puedes eliminar cuentas con saldo $0 y sin deuda pendiente.
+                </p>
+                <button
+                  type="button"
+                  className="danger-btn tiny"
+                  onClick={() => {
+                    setDeleteError(null)
+                    setConfirmDeleteAccountId(account.id)
+                  }}
+                >
+                  Eliminar cuenta
+                </button>
+              </div>
+            )}
+          </Card>
+        )}
+      </section>
+    )
+  }
+
+  /* ==========================================================================
+     MODALES COMPARTIDOS
+     ========================================================================== */
+  const renderModals = () => (
+    <>
+      <Modal
+        isOpen={activeModal?.kind === 'income'}
+        title="Nuevo ingreso"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'income' && (
+          <IncomeModalForm
+            liquidAccounts={liquidAccounts}
+            projects={projects}
+            defaultDate={now.dateKey}
+            defaultAccountId={activeModal.defaultAccountId}
+            tithePending={titheSummary.pendingBalance}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordIncome(input)
+              showNotice(
+                input.subjectToTithe
+                  ? 'Ingreso registrado con obligación de diezmo del 10%.'
+                  : 'Ingreso registrado correctamente.',
+              )
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'expense'}
+        title="Nuevo gasto"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'expense' && (
+          <ExpenseModalForm
+            liquidAccounts={liquidAccounts}
+            projects={projects}
+            defaultDate={now.dateKey}
+            defaultAccountId={activeModal.defaultAccountId}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordExpense(input)
+              showNotice('Gasto registrado correctamente.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'transfer'}
+        title="Transferir entre cuentas"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'transfer' && (
+          <TransferModalForm
+            liquidAccounts={liquidAccounts}
+            defaultDate={now.dateKey}
+            defaultSourceId={activeModal.defaultSourceId}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordTransfer(input)
+              showNotice('Transferencia completada sin duplicar ingresos ni gastos.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'tithe_settlement'}
+        title="Liquidar diezmo"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'tithe_settlement' && (
+          <TitheSettlementModalForm
+            liquidAccounts={liquidAccounts}
+            titheSummary={titheSummary}
+            defaultDate={now.dateKey}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordTitheSettlement(input)
+              showNotice('Liquidación de diezmo registrada correctamente.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'credit_purchase'}
+        title="Registrar compra con tarjeta"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'credit_purchase' && (
+          <CreditPurchaseModalForm
+            creditAccounts={creditAccounts}
+            projects={projects}
+            defaultDate={now.dateKey}
+            defaultCardId={activeModal.defaultCardId}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordCreditPurchase(input)
+              showNotice('Compra con tarjeta registrada.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'credit_payment'}
+        title="Pagar tarjeta de crédito"
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'credit_payment' && (
+          <CreditPaymentModalForm
+            creditAccounts={creditAccounts}
+            liquidAccounts={liquidAccounts}
+            defaultDate={now.dateKey}
+            defaultCardId={activeModal.defaultCardId}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(input) => {
+              onRecordCreditPayment(input)
+              showNotice('Pago de tarjeta registrado sin duplicar gastos.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'account_form'}
+        title={
+          activeModal?.kind === 'account_form' && activeModal.editing
+            ? `Editar cuenta — ${activeModal.editing.name}`
+            : 'Nueva cuenta financiera'
+        }
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'account_form' && (
+          <AccountModalForm
+            editingAccount={activeModal.editing}
+            defaultDate={now.dateKey}
+            onClose={() => setActiveModal(null)}
+            onCreate={(input, dateKey) => {
+              onCreateAccount(input, dateKey)
+              showNotice(`Cuenta «${input.name.trim()}» creada.`)
+            }}
+            onUpdate={(id, patch) => {
+              onUpdateAccount(id, patch)
+              showNotice('Cuenta actualizada.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'opening_balance'}
+        title={
+          activeModal?.kind === 'opening_balance'
+            ? `Saldo inicial — ${activeModal.account.name}`
+            : 'Saldo inicial'
+        }
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'opening_balance' && (
+          <OpeningBalanceModalForm
+            account={activeModal.account}
+            defaultDate={now.dateKey}
+            onClose={() => setActiveModal(null)}
+            onSubmit={(accountId, amount, dateKey, notes) => {
+              onSetOpeningBalance(accountId, amount, dateKey, notes)
+              showNotice('Saldo inicial actualizado en el historial.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(detailMovement)}
+        title="Detalle del movimiento"
+        onClose={() => setActiveModal(null)}
+      >
+        {detailMovement && (
+          <MovementDetailModalContent
+            movement={detailMovement}
+            accountsMap={accountsMap}
+            projectsMap={projectsMap}
+            tithePending={titheSummary.pendingBalance}
+            defaultDate={now.dateKey}
+            onClose={() => setActiveModal(null)}
+            onReverse={(id, dateKey, reason) => {
+              onReverseMovement(id, dateKey, reason)
+              showNotice('Movimiento revertido explícitamente y saldos restablecidos.')
+            }}
+          />
+        )}
+      </Modal>
+    </>
+  )
+
+  if (selectedAccount) {
+    return (
+      <>
+        {isTitheAccountType(selectedAccount.type)
+          ? renderTitheDetail()
+          : renderAccountDetail(selectedAccount)}
+        {renderModals()}
+      </>
+    )
+  }
+
+  /* ==========================================================================
+     VISTA PRINCIPAL DE FINANZAS
+     ========================================================================== */
   return (
     <section className="mod-screen" aria-label="Finanzas">
       <PageHeader
         title={meta.title}
-        subtitle={meta.subtitle}
-        actionLabel={meta.actionLabel}
-        onAction={() => setModalState({ isOpen: true, editing: null })}
+        subtitle="Cuentas, diezmo selectivo, transferencias, tarjetas de crédito e historial local."
+        actionLabel="＋ Ingreso"
+        onAction={() => setActiveModal({ kind: 'income' })}
       />
 
       {feedback && (
@@ -309,7 +925,319 @@ export function FinancePage({
         </div>
       )}
 
-      {/* Selector de período */}
+      {/* 1. Resumen patrimonial superior */}
+      <div className="fin-overview-grid" aria-label="Resumen patrimonial">
+        <div className="card mod-stat-card fin-stat-card--hero">
+          <span className="mod-kpi-label">Dinero disponible neto</span>
+          <strong
+            className={`mod-stat-value${
+              overview.netAvailableMoney < 0 ? ' fin-val-expense' : ' fin-val-income'
+            }`}
+          >
+            {formatCurrencyCOP(overview.netAvailableMoney)}
+          </strong>
+          <span className="task-meta">Efectivo y digitales menos diezmo pendiente</span>
+        </div>
+
+        <div className="card mod-stat-card">
+          <span className="mod-kpi-label">Efectivo y digitales</span>
+          <strong className="mod-stat-value">{formatCurrencyCOP(overview.totalLiquidAssets)}</strong>
+          <span className="task-meta">
+            {liquidAccounts.length} {liquidAccounts.length === 1 ? 'cuenta' : 'cuentas'} de dinero
+            propio
+          </span>
+        </div>
+
+        <button
+          type="button"
+          className="card mod-stat-card fin-stat-card--clickable"
+          onClick={() => setSelectedAccountId(TITHE_ACCOUNT_ID)}
+        >
+          <span className="mod-kpi-label">Diezmo pendiente</span>
+          <strong className="mod-stat-value fin-val-tithe">
+            {formatCurrencyCOP(overview.tithePending)}
+          </strong>
+          <span className="task-meta">Obligación separada · ver detalle ›</span>
+        </button>
+
+        <div className="card mod-stat-card">
+          <span className="mod-kpi-label">Deuda de tarjetas</span>
+          <strong
+            className={`mod-stat-value${overview.totalCreditDebt > 0 ? ' fin-val-expense' : ''}`}
+          >
+            {formatCurrencyCOP(overview.totalCreditDebt)}
+          </strong>
+          <span className="task-meta">
+            {creditAccounts.length}{' '}
+            {creditAccounts.length === 1 ? 'tarjeta activa' : 'tarjetas activas'}
+          </span>
+        </div>
+
+        <div className="card mod-stat-card">
+          <span className="mod-kpi-label">Cupo crédito disponible</span>
+          <strong className="mod-stat-value">{formatCurrencyCOP(overview.totalCreditAvailable)}</strong>
+          <span className="task-meta">Línea de crédito · no es dinero propio</span>
+        </div>
+      </div>
+
+      {/* 2. Acciones rápidas */}
+      <div className="fin-actions-bar" role="group" aria-label="Acciones rápidas de Finanzas">
+        <button
+          type="button"
+          className="primary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'income' })}
+        >
+          ＋ Nuevo ingreso
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'expense' })}
+        >
+          － Nuevo gasto
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'transfer' })}
+        >
+          ⇄ Transferir
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'credit_purchase' })}
+        >
+          Compra con tarjeta
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'credit_payment' })}
+        >
+          Pagar tarjeta
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip fin-action-chip--tithe"
+          onClick={() => setActiveModal({ kind: 'tithe_settlement' })}
+        >
+          ✦ Liquidar diezmo
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={() => setActiveModal({ kind: 'account_form', editing: null })}
+        >
+          ＋ Crear cuenta
+        </button>
+      </div>
+
+      {/* 3. Cuentas y Tarjetas */}
+      <div className="fin-accounts-section">
+        <div className="fin-section-head">
+          <h2>Tus cuentas</h2>
+          <span className="task-meta">
+            Toca cualquier cuenta para ver su historial o registrar su saldo inicial
+          </span>
+        </div>
+
+        <div className="fin-accounts-grid">
+          {liquidAccounts.map((acc) => (
+            <div key={acc.id} className="card fin-account-card">
+              <div
+                className="fin-account-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedAccountId(acc.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setSelectedAccountId(acc.id)
+                  }
+                }}
+              >
+                <div className="fin-account-top">
+                  <div className="fin-account-name-col">
+                    <strong>{acc.name}</strong>
+                    <span className="task-meta">
+                      {FINANCE_ACCOUNT_TYPE_LABELS[acc.type]}
+                      {acc.institution ? ` · ${acc.institution}` : ''}
+                    </span>
+                  </div>
+                  <span className="tag">{acc.currency}</span>
+                </div>
+                <div
+                  className={`fin-account-balance${
+                    acc.currentBalance < 0 ? ' fin-val-expense' : ''
+                  }`}
+                >
+                  {formatCurrencyCOP(acc.currentBalance)}
+                </div>
+                <div className="fin-account-foot">
+                  <span>Saldo inicial: {formatCurrencyCOP(acc.openingBalance)}</span>
+                  <span>Detalle ›</span>
+                </div>
+              </div>
+              <div className="fin-account-quick">
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() => setActiveModal({ kind: 'opening_balance', account: acc })}
+                >
+                  Saldo inicial
+                </button>
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() => setActiveModal({ kind: 'income', defaultAccountId: acc.id })}
+                >
+                  ＋ Ingreso
+                </button>
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() => setActiveModal({ kind: 'expense', defaultAccountId: acc.id })}
+                >
+                  － Gasto
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {/* Tarjeta especial Diezmo */}
+          {titheAccount && (
+            <div className="card fin-account-card fin-account-card--tithe">
+              <div
+                className="fin-account-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedAccountId(titheAccount.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setSelectedAccountId(titheAccount.id)
+                  }
+                }}
+              >
+                <div className="fin-account-top">
+                  <div className="fin-account-name-col">
+                    <strong>{titheAccount.name}</strong>
+                    <span className="task-meta">Obligación pendiente (no suma al patrimonio)</span>
+                  </div>
+                  <span className="fin-type-pill fin-type-pill--tithe_settlement">Especial</span>
+                </div>
+                <div className="fin-account-balance fin-val-tithe">
+                  {formatCurrencyCOP(titheSummary.pendingBalance)}
+                </div>
+                <div className="fin-account-foot">
+                  <span>
+                    Generado {formatCurrencyCOP(titheSummary.totalGenerated)} · Pagado{' '}
+                    {formatCurrencyCOP(titheSummary.totalSettled)}
+                  </span>
+                  <span>Detalle ›</span>
+                </div>
+              </div>
+              <div className="fin-account-quick">
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() => setSelectedAccountId(titheAccount.id)}
+                >
+                  Ver historial
+                </button>
+                <button
+                  type="button"
+                  className="primary tiny"
+                  disabled={titheSummary.pendingBalance <= 0}
+                  onClick={() => setActiveModal({ kind: 'tithe_settlement' })}
+                >
+                  Liquidar diezmo
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tarjetas de crédito */}
+          {creditAccounts.map((card) => (
+            <div key={card.id} className="card fin-account-card fin-account-card--credit">
+              <div
+                className="fin-account-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedAccountId(card.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setSelectedAccountId(card.id)
+                  }
+                }}
+              >
+                <div className="fin-account-top">
+                  <div className="fin-account-name-col">
+                    <strong>{card.name}</strong>
+                    <span className="task-meta">
+                      Tarjeta de crédito{card.institution ? ` · ${card.institution}` : ''}
+                    </span>
+                  </div>
+                  <span className="tag">{card.creditUtilizationPercent}% uso</span>
+                </div>
+                <div className="fin-credit-metrics">
+                  <div>
+                    <span className="task-meta">Utilizado</span>
+                    <strong className="fin-val-expense">
+                      {formatCurrencyCOP(card.creditUsed)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="task-meta">Disponible</span>
+                    <strong className="fin-val-income">
+                      {formatCurrencyCOP(card.creditAvailable)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="task-meta">Cupo total</span>
+                    <strong>{formatCurrencyCOP(card.creditLimit)}</strong>
+                  </div>
+                </div>
+                <div
+                  className="progress"
+                  aria-label={`Utilización ${card.creditUtilizationPercent}%`}
+                >
+                  <span
+                    style={{
+                      width: `${Math.min(100, Math.max(0, card.creditUtilizationPercent))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="fin-account-quick">
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() =>
+                    setActiveModal({ kind: 'credit_purchase', defaultCardId: card.id })
+                  }
+                >
+                  ＋ Compra
+                </button>
+                <button
+                  type="button"
+                  className="primary tiny"
+                  disabled={card.creditUsed <= 0}
+                  onClick={() =>
+                    setActiveModal({ kind: 'credit_payment', defaultCardId: card.id })
+                  }
+                >
+                  Pagar tarjeta
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 4. Reporte del período + Filtros + Historial */}
       <div className="tabs" role="tablist" aria-label="Período financiero">
         {PERIOD_OPTIONS.map((p) => (
           <button
@@ -328,60 +1256,87 @@ export function FinancePage({
         ))}
       </div>
 
-      {/* KPIs calculados exclusivamente desde movimientos */}
-      <div className="fin-kpi-grid">
+      <div className="fin-kpi-grid" aria-label="Reporte del período">
         <div className="card mod-stat-card">
-          <span className="mod-kpi-label">Ingresos</span>
+          <span className="mod-kpi-label">Ingresos del período</span>
           <strong className="mod-stat-value fin-val-income">
-            {formatCurrencyCOP(summary.totalIncome)}
+            {formatCurrencyCOP(report.totalIncome)}
           </strong>
           <span className="task-meta">
-            {summary.incomeCount} {summary.incomeCount === 1 ? 'movimiento' : 'movimientos'}
+            {report.incomeCount} {report.incomeCount === 1 ? 'ingreso' : 'ingresos'}
+            {report.titheGeneratedInPeriod > 0
+              ? ` · Neto 90%: ${formatCurrencyCOP(report.netIncomeForPlanning)}`
+              : ''}
           </span>
         </div>
 
         <div className="card mod-stat-card">
-          <span className="mod-kpi-label">Gastos</span>
+          <span className="mod-kpi-label">Gastos del período</span>
           <strong className="mod-stat-value fin-val-expense">
-            {formatCurrencyCOP(summary.totalExpense)}
+            {formatCurrencyCOP(report.totalExpense)}
           </strong>
           <span className="task-meta">
-            {summary.expenseCount} {summary.expenseCount === 1 ? 'movimiento' : 'movimientos'}
+            {report.expenseCount} {report.expenseCount === 1 ? 'gasto' : 'gastos'} (incluye compras
+            con tarjeta; sin duplicar pagos ni transferencias)
           </span>
         </div>
 
         <div className="card mod-stat-card">
-          <span className="mod-kpi-label">Balance</span>
+          <span className="mod-kpi-label">Balance del período</span>
           <strong
             className={`mod-stat-value${
-              summary.balance > 0
+              report.balance > 0
                 ? ' fin-val-income'
-                : summary.balance < 0
+                : report.balance < 0
                   ? ' fin-val-expense'
                   : ''
             }`}
           >
-            {formatCurrencyCOP(summary.balance)}
+            {formatCurrencyCOP(report.balance)}
           </strong>
           <span className="task-meta">
-            {dateFilter ? `Fecha: ${dateFilter}` : FINANCE_PERIOD_LABELS[period]}
+            {dateFilter
+              ? `Fecha: ${formatShortDueDate(dateFilter, now.dateKey)}`
+              : FINANCE_PERIOD_LABELS[period]}
           </span>
         </div>
       </div>
 
       {/* Filtros */}
       <div className="card fin-filters-card">
-        <div className="fin-filters-grid">
+        <div className="fin-filters-grid fin-filters-grid--5">
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="fin-filter-acc">Cuenta</label>
+            <select
+              id="fin-filter-acc"
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+            >
+              <option value="all">Todas las cuentas</option>
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name}
+                </option>
+              ))}
+              {hasLegacyUnassigned && (
+                <option value="unassigned">Históricos sin cuenta asignada</option>
+              )}
+            </select>
+          </div>
+
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="fin-filter-type">Tipo</label>
             <select
               id="fin-filter-type"
               value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value as 'all' | FinanceEntryType)}
+              onChange={(e) => setTypeFilter(e.target.value as FinanceMovementType | 'all')}
             >
-              <option value="all">Todos</option>
-              <option value="income">Solo ingresos</option>
-              <option value="expense">Solo gastos</option>
+              <option value="all">Todos los tipos</option>
+              {MOVEMENT_TYPE_FILTERS.map((t) => (
+                <option key={t} value={t}>
+                  {FINANCE_MOVEMENT_TYPE_LABELS[t]}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -392,27 +1347,27 @@ export function FinancePage({
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
             >
-              <option value="all">Todas las categorías</option>
-              {availableCategories.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
+              <option value="all">Todas</option>
+              {allCategories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
                 </option>
               ))}
             </select>
           </div>
 
           <div className="field" style={{ marginBottom: 0 }}>
-            <label htmlFor="fin-filter-project">Proyecto</label>
+            <label htmlFor="fin-filter-proj">Proyecto</label>
             <select
-              id="fin-filter-project"
+              id="fin-filter-proj"
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
             >
               <option value="all">Todos</option>
-              <option value="none">Personal (sin proyecto)</option>
-              {projects.map((proj) => (
-                <option key={proj.id} value={proj.id}>
-                  {proj.name}
+              <option value="none">Personal / sin proyecto</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
                 </option>
               ))}
             </select>
@@ -433,9 +1388,9 @@ export function FinancePage({
           <div style={{ marginTop: 10 }}>
             <button
               type="button"
-              className="ghost-btn"
-              style={{ paddingLeft: 0 }}
+              className="secondary tiny"
               onClick={() => {
+                setAccountFilter('all')
                 setTypeFilter('all')
                 setCategoryFilter('all')
                 setProjectFilter('all')
@@ -448,178 +1403,63 @@ export function FinancePage({
         )}
       </div>
 
+      {/* Historial y Distribución */}
       <div className="grid">
-        {/* Lista de movimientos */}
         <Card
-          title="Movimientos"
-          badge={`${filteredEntries.length}`}
-          headerAction={
-            <button
-              type="button"
-              className="secondary today-add-event-btn"
-              onClick={() => setModalState({ isOpen: true, editing: null })}
-            >
-              ＋ Registrar
-            </button>
-          }
+          title="Historial de movimientos"
+          badge={`${filteredMovements.length} ${
+            filteredMovements.length === 1 ? 'registro' : 'registros'
+          }`}
         >
-          {filteredEntries.length > 0 ? (
-            <div>
-              {filteredEntries.map((entry) => {
-                const linkedProj = entry.projectId ? projectMap.get(entry.projectId) : null
-                return (
-                  <div key={entry.id} className="fin-entry-block">
-                    <div className="list-row">
-                      <div className="task-text">
-                        <div className="fin-entry-title-row">
-                          <span
-                            className={`fin-type-dot fin-type-dot--${entry.type}`}
-                            aria-hidden="true"
-                          />
-                          <strong className="task-title">{entry.description}</strong>
-                        </div>
-                        <div className="task-meta">
-                          {formatShortDueDate(entry.date, now.dateKey)} · {entry.category}
-                          {linkedProj ? ` · ${linkedProj.name}` : ''}
-                        </div>
-                        {entry.notes && <div className="task-meta">{entry.notes}</div>}
-                      </div>
-
-                      <div className="fin-entry-right">
-                        <strong
-                          className={`fin-entry-amount ${
-                            entry.type === 'income' ? 'fin-val-income' : 'fin-val-expense'
-                          }`}
-                        >
-                          {entry.type === 'income' ? '+' : '-'}
-                          {formatCurrencyCOP(entry.amount)}
-                        </strong>
-
-                        <div className="row-actions">
-                          <button
-                            type="button"
-                            className="ghost-btn"
-                            onClick={() => setModalState({ isOpen: true, editing: entry })}
-                          >
-                            Editar
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost-btn ghost-btn--danger"
-                            onClick={() => setConfirmDeleteId(entry.id)}
-                          >
-                            Eliminar
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {confirmDeleteId === entry.id && (
-                      <div className="cal-delete-confirm" role="alert" style={{ marginBottom: 10 }}>
-                        <p>¿Eliminar el movimiento «{entry.description}»?</p>
-                        <div className="cal-manager-form-actions">
-                          <button
-                            type="button"
-                            className="secondary"
-                            onClick={() => setConfirmDeleteId(null)}
-                          >
-                            Cancelar
-                          </button>
-                          <button
-                            type="button"
-                            className="danger-btn"
-                            onClick={() => {
-                              setConfirmDeleteId(null)
-                              onDeleteEntry(entry.id)
-                              showFeedback('Movimiento eliminado.')
-                            }}
-                          >
-                            Sí, eliminar
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
+          {filteredMovements.length > 0 ? (
+            <div className="fin-movement-list">
+              {filteredMovements.map((m) => renderMovementRow(m))}
             </div>
           ) : (
-            <div className="empty">
+            <div className="empty" style={{ padding: '32px 14px' }}>
               <strong>
-                {entries.length === 0
+                {movements.length === 0
                   ? 'Aún no hay movimientos registrados'
-                  : 'Sin movimientos para estos filtros'}
+                  : 'Sin movimientos con los filtros actuales'}
               </strong>
-              {entries.length === 0
-                ? 'Registra tu primer ingreso o gasto personal o de proyecto para ver totales reales aquí.'
-                : 'Prueba cambiando el período o limpiando los filtros.'}
-              {entries.length === 0 && (
-                <div style={{ marginTop: 14 }}>
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => setModalState({ isOpen: true, editing: null })}
-                  >
-                    ＋ Registrar primer movimiento
-                  </button>
-                </div>
-              )}
+              {movements.length === 0
+                ? 'Empieza registrando el saldo inicial de tus cuentas o tu primer ingreso/gasto real.'
+                : 'Cambia el período o limpia los filtros para consultar todo el historial.'}
             </div>
           )}
         </Card>
 
-        {/* Distribución de gastos por categoría */}
-        <Card title="Gastos por categoría" badge={formatCurrencyCOP(summary.totalExpense)}>
-          {summary.expensesByCategory.length > 0 ? (
+        <Card title="Gastos por categoría" badge={formatCurrencyCOP(report.totalExpense)}>
+          {report.expensesByCategory.length > 0 ? (
             <div className="fin-breakdown-list">
-              {summary.expensesByCategory.map((item) => (
+              {report.expensesByCategory.map((item) => (
                 <div key={item.category} className="fin-breakdown-item">
                   <div className="fin-breakdown-head">
-                    <span>{item.category}</span>
-                    <strong>
+                    <strong>{item.category}</strong>
+                    <span>
                       {formatCurrencyCOP(item.total)} ({item.percent}%)
-                    </strong>
+                    </span>
                   </div>
-                  <div className="progress">
+                  <div
+                    className="progress"
+                    style={{ marginTop: 6 }}
+                    aria-label={`${item.category} ${item.percent}%`}
+                  >
                     <span style={{ width: `${item.percent}%` }} />
                   </div>
                 </div>
               ))}
             </div>
           ) : (
-            <div className="empty" style={{ padding: '28px 12px' }}>
+            <div className="empty" style={{ padding: '24px 12px' }}>
               <strong>Sin gastos en este período</strong>
-              Cuando registres gastos verás aquí su distribución porcentual por categoría.
+              Registra gastos o compras con tarjeta para ver su distribución por categoría.
             </div>
           )}
         </Card>
       </div>
 
-      <Modal
-        isOpen={modalState.isOpen}
-        title={modalState.editing ? 'Editar movimiento' : 'Nuevo movimiento'}
-        onClose={() => setModalState({ isOpen: false, editing: null })}
-      >
-        {modalState.isOpen && (
-          <FinanceFormContent
-            initialEntry={modalState.editing}
-            defaultDate={now.dateKey}
-            projects={projects}
-            onClose={() => setModalState({ isOpen: false, editing: null })}
-            onSave={(input) => {
-              if (modalState.editing) {
-                onUpdateEntry(modalState.editing.id, input)
-                showFeedback('Movimiento actualizado.')
-              } else {
-                onAddEntry(input)
-                showFeedback(
-                  input.type === 'income' ? 'Ingreso registrado.' : 'Gasto registrado.',
-                )
-              }
-            }}
-          />
-        )}
-      </Modal>
+      {renderModals()}
     </section>
   )
 }

@@ -728,12 +728,23 @@ export function App() {
 
             {activePage === 'finance' && (
               <FinancePage
-                entries={workspace.financeEntries}
+                accounts={workspace.financeAccounts}
+                movements={workspace.financeMovements}
+                titheSummary={workspace.titheSummary}
+                overview={workspace.financeOverview}
                 projects={workspace.projects}
                 now={now}
-                onAddEntry={workspace.addFinanceEntry}
-                onUpdateEntry={workspace.updateFinanceEntry}
-                onDeleteEntry={workspace.deleteFinanceEntry}
+                onCreateAccount={workspace.createFinanceAccount}
+                onUpdateAccount={workspace.updateFinanceAccount}
+                onSetOpeningBalance={workspace.setFinanceAccountOpeningBalance}
+                onDeleteAccount={workspace.deleteFinanceAccount}
+                onRecordIncome={workspace.recordFinanceIncome}
+                onRecordExpense={workspace.recordFinanceExpense}
+                onRecordTransfer={workspace.recordFinanceTransfer}
+                onRecordTitheSettlement={workspace.recordTitheSettlement}
+                onRecordCreditPurchase={workspace.recordCreditPurchase}
+                onRecordCreditPayment={workspace.recordCreditPayment}
+                onReverseMovement={workspace.reverseFinanceMovement}
               />
             )}
 

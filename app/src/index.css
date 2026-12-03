@@ -5016,9 +5016,422 @@ h3 {
   color: var(--ink);
 }
 
+/* Finanzas v2: Cuentas, Diezmo, Transferencias, Tarjetas de crédito e Historial */
+.fin-val-tithe {
+  color: var(--priority-alta-ink);
+}
+
+.fin-val-neutral {
+  color: var(--ink);
+}
+
+.fin-val-muted {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.fin-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.fin-stat-card--hero {
+  border-color: var(--green-line);
+  background: var(--green-soft);
+}
+
+.fin-stat-card--clickable {
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.fin-stat-card--clickable:hover {
+  background: var(--panel-hover);
+  border-color: var(--line-strong);
+}
+
+.fin-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fin-action-chip {
+  padding: 9px 13px;
+  font-size: 12.5px;
+  border-radius: 11px;
+  white-space: nowrap;
+}
+
+.fin-action-chip--tithe {
+  border-color: var(--warm-bar);
+  color: var(--priority-alta-ink);
+}
+
+.fin-accounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fin-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fin-section-head h2 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: -0.3px;
+}
+
+.fin-accounts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+  min-width: 0;
+}
+
+.fin-account-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fin-account-card--tithe {
+  border-color: var(--warm-bar);
+  background: var(--priority-alta-bg);
+}
+
+.fin-account-card--credit {
+  border-color: var(--line-strong);
+}
+
+.fin-account-clickable {
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fin-account-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fin-account-name-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fin-account-name-col strong {
+  font-size: 15px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fin-account-balance {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.fin-account-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted-strong);
+}
+
+.fin-account-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.fin-credit-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fin-credit-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fin-credit-metrics strong {
+  font-size: 13px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fin-filters-grid--5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.fin-movement-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.fin-movement-row,
+.fin-tithe-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 6px;
+  border-bottom: 1px solid var(--line-subtle);
+  text-align: left;
+  min-width: 0;
+  transition: background-color 0.14s ease;
+}
+
+.fin-movement-row:last-child,
+.fin-tithe-row:last-child {
+  border-bottom: 0;
+}
+
+.fin-movement-row:hover {
+  background: var(--panel-hover);
+  border-radius: 10px;
+}
+
+.fin-movement-row.is-reversed,
+.fin-tithe-row.is-reversed {
+  opacity: 0.65;
+}
+
+.fin-movement-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.fin-movement-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.fin-movement-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.fin-movement-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.fin-movement-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.fin-type-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted-strong);
+  white-space: nowrap;
+}
+
+.fin-type-pill--income {
+  background: var(--green-soft);
+  color: var(--green-ink);
+}
+
+.fin-type-pill--expense,
+.fin-type-pill--credit_purchase {
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+}
+
+.fin-type-pill--tithe_settlement,
+.fin-type-pill--tithe_badge {
+  background: var(--priority-alta-bg);
+  color: var(--priority-alta-ink);
+}
+
+.fin-type-pill--transfer,
+.fin-type-pill--credit_payment,
+.fin-type-pill--opening_balance {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.fin-type-pill--reversal,
+.fin-type-pill--reversed {
+  background: var(--soft);
+  color: var(--muted);
+}
+
+.fin-preview-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--panel-subtle);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.fin-preview-box--danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+}
+
+.fin-preview-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.7px;
+  color: var(--muted);
+}
+
+.fin-preview-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--ink);
+  flex-wrap: wrap;
+}
+
+.fin-preview-warn {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--danger-ink);
+  font-weight: 600;
+}
+
+.fin-quick-amount-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -4px 0 12px;
+}
+
+.fin-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+  margin-top: 6px;
+}
+
+.fin-checkbox-row input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--green);
+  flex-shrink: 0;
+}
+
+.fin-detail-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-subtle);
+  margin-bottom: 12px;
+}
+
+.fin-detail-amount {
+  font-size: 26px;
+  letter-spacing: -0.7px;
+  color: var(--ink);
+}
+
+.fin-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.fin-detail-val {
+  margin: 3px 0 0;
+  font-size: 13.5px;
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.fin-admin-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1180px) {
+  .fin-overview-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .fin-filters-grid--5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 960px) {
   .mod-summary-grid,
-  .fin-filters-grid {
+  .fin-filters-grid,
+  .fin-filters-grid--5,
+  .fin-overview-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -5055,12 +5468,28 @@ h3 {
     padding: 7px 10px;
   }
 
-  .fin-kpi-grid {
+  .fin-kpi-grid,
+  .fin-filters-grid,
+  .fin-filters-grid--5,
+  .fin-accounts-grid,
+  .fin-detail-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .fin-filters-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .fin-overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .fin-stat-card--hero {
+    grid-column: 1 / -1;
+  }
+
+  .fin-action-chip {
+    flex: 1 1 calc(50% - 6px);
+    text-align: center;
+    padding: 10px 8px;
+    font-size: 12.5px;
+    white-space: normal;
   }
 
   .mod-summary-grid {

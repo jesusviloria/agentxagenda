@@ -275,26 +275,114 @@ export interface NoteInput {
 }
 
 // ============================================================================
-// Módulo Finanzas (ingresos y gastos personales y por proyecto)
+// Módulo Finanzas (cuentas, diezmo selectivo, transferencias, crédito e historial)
 // ============================================================================
 
 export type FinanceEntryType = 'income' | 'expense'
 
+export type FinanceMovementType =
+  | 'income'
+  | 'expense'
+  | 'transfer'
+  | 'credit_purchase'
+  | 'credit_payment'
+  | 'opening_balance'
+  | 'tithe_settlement'
+  | 'reversal'
+
+export type FinanceAccountType =
+  | 'cash'
+  | 'bank'
+  | 'digital_wallet'
+  | 'savings'
+  | 'credit'
+  | 'tithe'
+
 export type FinancePeriod = 'this_month' | 'last_30_days' | 'this_year' | 'all'
 
-export interface FinanceEntryItem {
+export interface FinanceAccount {
   id: string
-  type: FinanceEntryType
+  name: string
+  type: FinanceAccountType
+  /** Banco o entidad opcional (ideal para cuentas bancarias y tarjetas) */
+  institution?: string
+  /** Saldo de apertura registrado (para crédito: deuda inicial) */
+  openingBalance: number
+  /** Saldo calculado dinámicamente a partir de movimientos (no es fuente duplicada) */
+  currentBalance: number
+  /** Cupo total asignado (solo para cuentas tipo credit) */
+  creditLimit: number
+  /** Cupo utilizado calculado (solo para cuentas tipo credit) */
+  creditUsed: number
+  currency: string
+  isActive: boolean
+  /** Permite saldo negativo explícitamente en cuentas líquidas */
+  allowNegative?: boolean
+  /** Permite sobregiro explícitamente en tarjetas de crédito */
+  allowOverdraft?: boolean
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface FinanceAccountInput {
+  name: string
+  type: Exclude<FinanceAccountType, 'tithe'>
+  institution?: string
+  openingBalance?: number
+  creditLimit?: number
+  currency?: string
+  allowNegative?: boolean
+  allowOverdraft?: boolean
+}
+
+export interface FinanceAccountSnapshot extends FinanceAccount {
+  /** Cupo disponible = creditLimit - creditUsed (solo tarjetas de crédito) */
+  creditAvailable: number
+  /** Porcentaje del cupo utilizado (0..100+, solo tarjetas) */
+  creditUtilizationPercent: number
+  /** Obligación de diezmo pendiente (solo cuenta especial Diezmo) */
+  pendingTithe: number
+}
+
+export interface FinanceMovementItem {
+  id: string
+  type: FinanceMovementType
   description: string
   amount: number
   category: string
   /** Fecha YYYY-MM-DD */
   date: string
+  /** Cuenta de origen (gastos, transferencias, pagos de tarjeta, liquidación de diezmo) */
+  sourceAccountId?: string | null
+  /** Cuenta de destino (ingresos, transferencias, saldo inicial, referencia a diezmo) */
+  destinationAccountId?: string | null
+  /** Tarjeta de crédito (compras con tarjeta, pagos de tarjeta, saldo inicial de deuda) */
+  cardAccountId?: string | null
+  /** Proyecto opcional asociado */
   projectId?: string | null
+  /** Indica si un ingreso está sujeto a diezmo (10%) */
+  subjectToTithe?: boolean
+  /** ID de la obligación de diezmo generada o liquidada, si aplica */
+  titheObligationId?: string | null
+  /** ID del movimiento relacionado (ej. movimiento original que se revierte) */
+  relatedMovementId?: string | null
+  /** Tipo original del movimiento revertido cuando type === 'reversal' */
+  reversesType?: Exclude<FinanceMovementType, 'reversal'> | null
+  /** ID de la reversión que anuló este movimiento, si fue revertido */
+  reversedByMovementId?: string | null
+  /** Identificador compartido de pares de transferencia o auditoría */
+  transferGroupId?: string | null
+  /** Marca explícita de registros legados sin cuenta asignada */
+  isLegacyUnassigned?: boolean
   notes?: string
   createdAt: string
   updatedAt: string
   deletedAt?: string | null
+}
+
+export interface FinanceEntryItem extends FinanceMovementItem {
+  type: FinanceEntryType
 }
 
 export interface FinanceEntryInput {
@@ -305,4 +393,48 @@ export interface FinanceEntryInput {
   date: string
   projectId?: string | null
   notes?: string
+  sourceAccountId?: string | null
+  destinationAccountId?: string | null
+  subjectToTithe?: boolean
+}
+
+export interface TitheObligationItem {
+  id: string
+  /** Movimiento de ingreso que originó esta obligación (clave única anti-duplicado) */
+  sourceMovementId: string
+  accountId: string | null
+  grossIncomeAmount: number
+  /** Exactamente el 10% del ingreso bruto */
+  titheAmount: number
+  /** Exactamente el 90% restante disponible para planificación */
+  netIncomeAmount: number
+  date: string
+  description: string
+  status: 'active' | 'reversed'
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface TitheSummary {
+  totalGenerated: number
+  totalSettled: number
+  pendingBalance: number
+  activeObligationsCount: number
+  settlementsCount: number
+  obligations: TitheObligationItem[]
+  settlements: FinanceMovementItem[]
+}
+
+export interface FinanceDashboardOverview {
+  /** Dinero disponible neto = totalLiquidAssets - tithePending */
+  netAvailableMoney: number
+  /** Suma de saldos en cuentas de efectivo, bancarias, digitales y ahorros (sin Diezmo ni crédito) */
+  totalLiquidAssets: number
+  /** Suma del cupo utilizado en tarjetas de crédito */
+  totalCreditDebt: number
+  /** Suma del cupo disponible en tarjetas de crédito (no se suma como dinero propio) */
+  totalCreditAvailable: number
+  /** Obligación pendiente de diezmo */
+  tithePending: number
 }
