@@ -3,6 +3,7 @@ import type {
   TitheObligationItem,
   TitheSummary,
 } from '../../types/agenda'
+import { financeSyncQueue } from './financeSyncQueue'
 
 const TITHE_STORAGE_KEY = 'agenda_agentx_tithe_obligations_v1'
 const SCHEMA_VERSION_KEY = 'agenda_agentx_tithe_schema_version'
@@ -45,18 +46,24 @@ function readObligationsRaw(): TitheObligationItem[] {
     if (!Array.isArray(parsed)) return []
     const seenIds = new Set<string>()
     const seenSources = new Set<string>()
-    return parsed.filter((item): item is TitheObligationItem => {
+    const result: TitheObligationItem[] = []
+    for (const item of parsed) {
       if (
         !isValidObligation(item) ||
         seenIds.has(item.id) ||
         seenSources.has(item.sourceMovementId)
       ) {
-        return false
+        continue
       }
       seenIds.add(item.id)
       seenSources.add(item.sourceMovementId)
-      return true
-    })
+      result.push({
+        ...item,
+        syncStatus: item.syncStatus ?? 'pending',
+        lastSyncedAt: item.lastSyncedAt ?? null,
+      })
+    }
+    return result
   } catch {
     return []
   }
@@ -175,11 +182,19 @@ export const titheRepository = {
       date: params.date,
       description: params.description.trim(),
       status: 'active',
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       deletedAt: null,
     }
     writeObligationsRaw([created, ...all])
+    financeSyncQueue.enqueue({
+      entityType: 'tithe_obligation',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
     return created
   },
 
@@ -192,12 +207,20 @@ export const titheRepository = {
       updated = {
         ...o,
         status: 'reversed',
+        syncStatus: 'pending',
         updatedAt: nowIso,
       }
       return updated
     })
     if (updated) {
       writeObligationsRaw(next)
+      const obl = updated as TitheObligationItem
+      financeSyncQueue.enqueue({
+        entityType: 'tithe_obligation',
+        entityId: obl.id,
+        action: 'upsert',
+        payloadUpdatedAt: nowIso,
+      })
     }
     return updated
   },

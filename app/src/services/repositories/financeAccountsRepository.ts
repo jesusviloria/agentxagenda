@@ -3,6 +3,7 @@ import type {
   FinanceAccountInput,
   FinanceAccountType,
 } from '../../types/agenda'
+import { financeSyncQueue } from './financeSyncQueue'
 
 const ACCOUNTS_STORAGE_KEY = 'agenda_agentx_finance_accounts_v1'
 const ACCOUNTS_SEEDED_KEY = 'agenda_agentx_finance_accounts_seeded_v1'
@@ -163,11 +164,17 @@ function readAccountsRaw(): FinanceAccount[] {
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
     const seen = new Set<string>()
-    return parsed.filter((item): item is FinanceAccount => {
-      if (!isValidAccount(item) || seen.has(item.id)) return false
+    const result: FinanceAccount[] = []
+    for (const item of parsed) {
+      if (!isValidAccount(item) || seen.has(item.id)) continue
       seen.add(item.id)
-      return true
-    })
+      result.push({
+        ...item,
+        syncStatus: item.syncStatus ?? 'pending',
+        lastSyncedAt: item.lastSyncedAt ?? null,
+      })
+    }
+    return result
   } catch {
     return []
   }
@@ -190,33 +197,53 @@ export function ensureInitialFinanceAccounts(): FinanceAccount[] {
   const existing = readAccountsRaw()
   const alreadySeeded = window.localStorage.getItem(ACCOUNTS_SEEDED_KEY) === 'true'
 
-  if (alreadySeeded && existing.length > 0) {
-    // Garantizar que la cuenta especial Diezmo exista si por algún motivo faltara
+  if (existing.length > 0) {
+    // Garantizar que la cuenta especial Diezmo exista si por algún motivo faltara, sin re-sembrar cuentas ya presentes
     const hasTithe = existing.some((a) => a.id === TITHE_ACCOUNT_ID || a.type === 'tithe')
-    if (hasTithe) return existing
+    if (hasTithe) {
+      if (!alreadySeeded) {
+        try {
+          window.localStorage.setItem(ACCOUNTS_SEEDED_KEY, 'true')
+        } catch {
+          // Ignorar errores de cuota
+        }
+      }
+      return existing
+    }
     const nowIso = new Date().toISOString()
     const tithe = buildInitialAccounts(nowIso).find((a) => a.id === TITHE_ACCOUNT_ID)!
-    const next = [...existing, tithe]
+    const next = [...existing, { ...tithe, syncStatus: 'pending' as const, lastSyncedAt: null }]
     writeAccountsRaw(next)
+    financeSyncQueue.enqueue({
+      entityType: 'account',
+      entityId: tithe.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
     return next
   }
 
   const nowIso = new Date().toISOString()
-  const defaults = buildInitialAccounts(nowIso)
-  const existingIds = new Set(existing.map((a) => a.id))
-  const merged = [...existing]
+  const defaults = buildInitialAccounts(nowIso).map((acc) => ({
+    ...acc,
+    syncStatus: 'pending' as const,
+    lastSyncedAt: null,
+  }))
+  writeAccountsRaw(defaults)
   for (const acc of defaults) {
-    if (!existingIds.has(acc.id)) {
-      merged.push(acc)
-    }
+    financeSyncQueue.enqueue({
+      entityType: 'account',
+      entityId: acc.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
   }
-  writeAccountsRaw(merged)
   try {
     window.localStorage.setItem(ACCOUNTS_SEEDED_KEY, 'true')
   } catch {
     // Ignorar errores de cuota
   }
-  return merged
+  return defaults
 }
 
 export const financeAccountsRepository = {
@@ -262,12 +289,20 @@ export const financeAccountsRepository = {
       isActive: true,
       allowNegative: isCredit ? false : Boolean(input.allowNegative),
       allowOverdraft: isCredit ? Boolean(input.allowOverdraft) : false,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       deletedAt: null,
     }
 
     writeAccountsRaw([...all, created])
+    financeSyncQueue.enqueue({
+      entityType: 'account',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
     return created
   },
 
@@ -325,6 +360,7 @@ export const financeAccountsRepository = {
           isCredit && patch.allowOverdraft !== undefined
             ? patch.allowOverdraft
             : account.allowOverdraft,
+        syncStatus: 'pending',
         updatedAt: nowIso,
       }
       return updated
@@ -332,6 +368,12 @@ export const financeAccountsRepository = {
 
     if (updated) {
       writeAccountsRaw(next)
+      financeSyncQueue.enqueue({
+        entityType: 'account',
+        entityId: id,
+        action: 'upsert',
+        payloadUpdatedAt: nowIso,
+      })
     }
     return updated
   },
@@ -344,10 +386,22 @@ export const financeAccountsRepository = {
     const nowIso = new Date().toISOString()
     const next = all.map((account) =>
       account.id === id && account.type !== 'tithe'
-        ? { ...account, isActive: false, deletedAt: nowIso, updatedAt: nowIso }
+        ? {
+            ...account,
+            isActive: false,
+            deletedAt: nowIso,
+            syncStatus: 'pending' as const,
+            updatedAt: nowIso,
+          }
         : account,
     )
     writeAccountsRaw(next)
+    financeSyncQueue.enqueue({
+      entityType: 'account',
+      entityId: id,
+      action: 'delete',
+      payloadUpdatedAt: nowIso,
+    })
     return next.filter((a) => !a.deletedAt && a.isActive)
   },
 }

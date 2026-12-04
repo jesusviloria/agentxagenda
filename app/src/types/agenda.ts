@@ -300,6 +300,8 @@ export type FinanceAccountType =
 
 export type FinancePeriod = 'this_month' | 'last_30_days' | 'this_year' | 'all'
 
+export type FinanceSyncStatus = 'pending' | 'synced' | 'error'
+
 export interface FinanceAccount {
   id: string
   name: string
@@ -320,6 +322,9 @@ export interface FinanceAccount {
   allowNegative?: boolean
   /** Permite sobregiro explícitamente en tarjetas de crédito */
   allowOverdraft?: boolean
+  /** Estado de sincronización preparado para futura integración con Supabase */
+  syncStatus?: FinanceSyncStatus
+  lastSyncedAt?: string | null
   createdAt: string
   updatedAt: string
   deletedAt?: string | null
@@ -375,6 +380,11 @@ export interface FinanceMovementItem {
   transferGroupId?: string | null
   /** Marca explícita de registros legados sin cuenta asignada */
   isLegacyUnassigned?: boolean
+  /** Clave idempotente de operación para evitar duplicados al reintentar o pulsar varias veces */
+  idempotencyKey?: string | null
+  /** Estado de sincronización preparado para futura integración con Supabase */
+  syncStatus?: FinanceSyncStatus
+  lastSyncedAt?: string | null
   notes?: string
   createdAt: string
   updatedAt: string
@@ -411,9 +421,46 @@ export interface TitheObligationItem {
   date: string
   description: string
   status: 'active' | 'reversed'
+  syncStatus?: FinanceSyncStatus
+  lastSyncedAt?: string | null
   createdAt: string
   updatedAt: string
   deletedAt?: string | null
+}
+
+export type FinanceSyncEntityType = 'account' | 'movement' | 'tithe_obligation'
+
+export interface FinanceOutboxItem {
+  /** Clave idempotente única por entidad/operación */
+  idempotencyKey: string
+  entityType: FinanceSyncEntityType
+  entityId: string
+  action: 'upsert' | 'delete'
+  payloadUpdatedAt: string
+  syncStatus: FinanceSyncStatus
+  attempts: number
+  lastError?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface FinanceBackupFile {
+  app: 'Agenda AGENTX'
+  module: 'finance'
+  schemaVersion: 2
+  exportedAt: string
+  storageKeys: {
+    accounts: string
+    movements: string
+    titheObligations: string
+    outbox: string
+  }
+  data: {
+    accounts: FinanceAccount[]
+    movements: FinanceMovementItem[]
+    titheObligations: TitheObligationItem[]
+    outbox: FinanceOutboxItem[]
+  }
 }
 
 export interface TitheSummary {

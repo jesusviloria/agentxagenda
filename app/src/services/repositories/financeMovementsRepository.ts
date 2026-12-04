@@ -17,6 +17,10 @@ import {
   TITHE_ACCOUNT_ID,
 } from './financeAccountsRepository'
 import {
+  buildFinanceBackupPayload,
+  financeSyncQueue,
+} from './financeSyncQueue'
+import {
   calculateTitheBreakdown,
   computeTitheSummary,
   titheRepository,
@@ -133,6 +137,9 @@ function normalizeMovement(raw: FinanceMovementItem): FinanceMovementItem {
     reversedByMovementId: raw.reversedByMovementId ?? null,
     transferGroupId: raw.transferGroupId ?? null,
     isLegacyUnassigned,
+    idempotencyKey: raw.idempotencyKey ?? null,
+    syncStatus: raw.syncStatus ?? 'pending',
+    lastSyncedAt: raw.lastSyncedAt ?? null,
     deletedAt: raw.deletedAt ?? null,
   }
 }
@@ -543,6 +550,7 @@ export interface RecordIncomeInput {
   subjectToTithe: boolean
   projectId?: string | null
   notes?: string
+  idempotencyKey?: string
 }
 
 export interface RecordExpenseInput {
@@ -553,6 +561,7 @@ export interface RecordExpenseInput {
   date: string
   projectId?: string | null
   notes?: string
+  idempotencyKey?: string
 }
 
 export interface RecordTransferInput {
@@ -562,6 +571,7 @@ export interface RecordTransferInput {
   date: string
   description?: string
   notes?: string
+  idempotencyKey?: string
 }
 
 export interface RecordTitheSettlementInput {
@@ -570,6 +580,7 @@ export interface RecordTitheSettlementInput {
   date: string
   description?: string
   notes?: string
+  idempotencyKey?: string
 }
 
 export interface RecordCreditPurchaseInput {
@@ -580,6 +591,7 @@ export interface RecordCreditPurchaseInput {
   date: string
   projectId?: string | null
   notes?: string
+  idempotencyKey?: string
 }
 
 export interface RecordCreditPaymentInput {
@@ -589,6 +601,7 @@ export interface RecordCreditPaymentInput {
   date: string
   description?: string
   notes?: string
+  idempotencyKey?: string
 }
 
 export const financeMovementsRepository = {
@@ -657,6 +670,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: null,
       isLegacyUnassigned: false,
+      idempotencyKey: null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: 'Saldo de apertura registrado al crear la cuenta.',
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -665,6 +681,12 @@ export const financeMovementsRepository = {
 
     const all = readMovementsRaw()
     writeMovementsRaw([openingMovement, ...all])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: openingMovement.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
     return { account: created, openingMovement }
   },
 
@@ -782,7 +804,32 @@ export const financeMovementsRepository = {
       nextMovements = [createdOpening, ...nextMovements]
     }
 
-    writeMovementsRaw(nextMovements)
+      writeMovementsRaw(nextMovements)
+    if (activeOpening) {
+      const revEntry = nextMovements.find((m) => m.relatedMovementId === activeOpening.id)
+      if (revEntry) {
+        financeSyncQueue.enqueue({
+          entityType: 'movement',
+          entityId: revEntry.id,
+          action: 'upsert',
+          payloadUpdatedAt: nowIso,
+        })
+      }
+      financeSyncQueue.enqueue({
+        entityType: 'movement',
+        entityId: activeOpening.id,
+        action: 'upsert',
+        payloadUpdatedAt: nowIso,
+      })
+    }
+    if (createdOpening) {
+      financeSyncQueue.enqueue({
+        entityType: 'movement',
+        entityId: createdOpening.id,
+        action: 'upsert',
+        payloadUpdatedAt: nowIso,
+      })
+    }
     financeAccountsRepository.update(accountId, { openingBalance: cleanAmount })
     return createdOpening
   },
@@ -800,6 +847,20 @@ export const financeMovementsRepository = {
     const amount = parsePositiveAmount(input.amount, 'importe del ingreso')
 
     const { snapshots, movements } = getCurrentSnapshots()
+
+    // Protección idempotente: evita duplicar el ingreso o su diezmo si se reintenta la operación
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) {
+        const existingObl = existing.subjectToTithe
+          ? titheRepository.getBySourceMovementId(existing.id)
+          : null
+        return { movement: existing, obligation: existingObl }
+      }
+    }
+
     const destination = requireActiveAccount(
       snapshots,
       input.destinationAccountId,
@@ -841,6 +902,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: null,
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -848,6 +912,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return { movement: created, obligation }
   },
 
@@ -860,6 +931,15 @@ export const financeMovementsRepository = {
     const amount = parsePositiveAmount(input.amount, 'importe del gasto')
 
     const { snapshots, movements } = getCurrentSnapshots()
+
+    // Protección idempotente: evita duplicar el gasto si se reintenta o pulsa varias veces
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) return existing
+    }
+
     const source = requireActiveAccount(snapshots, input.sourceAccountId, 'cuenta de origen')
     if (!isLiquidAccountType(source.type)) {
       throw new Error(
@@ -891,6 +971,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: null,
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -898,6 +981,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return created
   },
 
@@ -918,6 +1008,12 @@ export const financeMovementsRepository = {
     }
 
     const { snapshots, movements } = getCurrentSnapshots()
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) return existing
+    }
     const source = requireActiveAccount(snapshots, input.sourceAccountId, 'cuenta de origen')
     const destination = requireActiveAccount(
       snapshots,
@@ -957,6 +1053,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId,
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -964,6 +1063,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return created
   },
 
@@ -976,6 +1082,12 @@ export const financeMovementsRepository = {
   recordTitheSettlement(input: RecordTitheSettlementInput): FinanceMovementItem {
     const amount = parsePositiveAmount(input.amount, 'importe a liquidar')
     const { snapshots, movements, titheSummary } = getCurrentSnapshots()
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) return existing
+    }
 
     if (titheSummary.pendingBalance <= 0) {
       throw new Error('No tienes obligaciones pendientes de diezmo por liquidar.')
@@ -1017,6 +1129,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: createMovementId('tithe_grp'),
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1024,6 +1139,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return created
   },
 
@@ -1040,6 +1162,12 @@ export const financeMovementsRepository = {
     const amount = parsePositiveAmount(input.amount, 'importe de la compra')
 
     const { snapshots, movements } = getCurrentSnapshots()
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) return existing
+    }
     const card = requireActiveAccount(snapshots, input.cardAccountId, 'tarjeta de crédito')
     if (!isCreditAccountType(card.type)) {
       throw new Error('Selecciona una tarjeta de crédito válida.')
@@ -1069,6 +1197,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: null,
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1076,6 +1207,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return created
   },
 
@@ -1088,6 +1226,12 @@ export const financeMovementsRepository = {
   recordCreditPayment(input: RecordCreditPaymentInput): FinanceMovementItem {
     const amount = parsePositiveAmount(input.amount, 'importe del pago')
     const { snapshots, movements } = getCurrentSnapshots()
+    if (input.idempotencyKey) {
+      const existing = movements.find(
+        (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
+      )
+      if (existing) return existing
+    }
     const card = requireActiveAccount(snapshots, input.cardAccountId, 'tarjeta de crédito')
     const source = requireActiveAccount(snapshots, input.sourceAccountId, 'cuenta de origen')
 
@@ -1132,6 +1276,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: createMovementId('ccpay_grp'),
       isLegacyUnassigned: false,
+      idempotencyKey: input.idempotencyKey ?? null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: input.notes?.trim() || undefined,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1139,6 +1286,13 @@ export const financeMovementsRepository = {
     }
 
     writeMovementsRaw([created, ...movements])
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: created.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+      idempotencyKey: input.idempotencyKey,
+    })
     return created
   },
 
@@ -1254,6 +1408,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: original.transferGroupId ?? null,
       isLegacyUnassigned: original.isLegacyUnassigned ?? false,
+      idempotencyKey: null,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
       notes: reason?.trim() || 'Movimiento revertido explícitamente por el usuario.',
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1276,10 +1433,42 @@ export const financeMovementsRepository = {
     const nextMovements = [
       reversal,
       ...movements.map((m) =>
-        m.id === original.id ? { ...m, reversedByMovementId: revId, updatedAt: nowIso } : m,
+        m.id === original.id
+          ? {
+              ...m,
+              reversedByMovementId: revId,
+              syncStatus: 'pending' as const,
+              updatedAt: nowIso,
+            }
+          : m,
       ),
     ]
     writeMovementsRaw(nextMovements)
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: reversal.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
+    financeSyncQueue.enqueue({
+      entityType: 'movement',
+      entityId: original.id,
+      action: 'upsert',
+      payloadUpdatedAt: nowIso,
+    })
     return reversal
+  },
+
+  /**
+   * Exporta un respaldo JSON íntegro de todas las cuentas, movimientos (incluidos históricos y reversiones),
+   * obligaciones de diezmo y cola de sincronización local.
+   */
+  exportBackupPayload() {
+    return buildFinanceBackupPayload({
+      accounts: financeAccountsRepository.listAll(),
+      movements: readMovementsRaw(),
+      titheObligations: titheRepository.listAll(),
+      outbox: financeSyncQueue.listAll(),
+    })
   },
 }

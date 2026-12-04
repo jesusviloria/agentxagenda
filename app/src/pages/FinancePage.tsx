@@ -3,13 +3,12 @@ import {
   AccountModalForm,
   CreditPaymentModalForm,
   CreditPurchaseModalForm,
-  ExpenseModalForm,
-  IncomeModalForm,
   MovementDetailModalContent,
   OpeningBalanceModalForm,
   TitheSettlementModalForm,
   TransferModalForm,
 } from '../components/finance/FinanceModals'
+import { FinanceTransactionFlow } from '../components/finance/FinanceTransactionFlow'
 import { Card } from '../components/ui/Card'
 import { Modal } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
@@ -27,6 +26,7 @@ import {
   filterFinanceMovements,
   FINANCE_MOVEMENT_TYPE_LABELS,
   FINANCE_PERIOD_LABELS,
+  financeMovementsRepository,
   formatCurrencyCOP,
   INCOME_CATEGORIES,
   type RecordCreditPaymentInput,
@@ -36,6 +36,7 @@ import {
   type RecordTitheSettlementInput,
   type RecordTransferInput,
 } from '../services/repositories/financeMovementsRepository'
+import { downloadFinanceBackupJson } from '../services/repositories/financeSyncQueue'
 import type {
   FinanceAccount,
   FinanceAccountInput,
@@ -697,55 +698,43 @@ export function FinancePage({
     )
   }
 
+  const handleExportFinanceBackup = () => {
+    const payload = financeMovementsRepository.exportBackupPayload()
+    const filename = downloadFinanceBackupJson(payload, now.dateKey)
+    showNotice(
+      `Respaldo exportado (${filename}): ${payload.data.accounts.length} cuentas y ${payload.data.movements.length} movimientos.`,
+    )
+  }
+
   /* ==========================================================================
      MODALES COMPARTIDOS
      ========================================================================== */
   const renderModals = () => (
     <>
-      <Modal
-        isOpen={activeModal?.kind === 'income'}
-        title="Nuevo ingreso"
-        onClose={() => setActiveModal(null)}
-      >
-        {activeModal?.kind === 'income' && (
-          <IncomeModalForm
-            liquidAccounts={liquidAccounts}
-            projects={projects}
-            defaultDate={now.dateKey}
-            defaultAccountId={activeModal.defaultAccountId}
-            tithePending={titheSummary.pendingBalance}
-            onClose={() => setActiveModal(null)}
-            onSubmit={(input) => {
-              onRecordIncome(input)
-              showNotice(
-                input.subjectToTithe
-                  ? 'Ingreso registrado con obligación de diezmo del 10%.'
-                  : 'Ingreso registrado correctamente.',
-              )
-            }}
-          />
-        )}
-      </Modal>
-
-      <Modal
-        isOpen={activeModal?.kind === 'expense'}
-        title="Nuevo gasto"
-        onClose={() => setActiveModal(null)}
-      >
-        {activeModal?.kind === 'expense' && (
-          <ExpenseModalForm
-            liquidAccounts={liquidAccounts}
-            projects={projects}
-            defaultDate={now.dateKey}
-            defaultAccountId={activeModal.defaultAccountId}
-            onClose={() => setActiveModal(null)}
-            onSubmit={(input) => {
-              onRecordExpense(input)
-              showNotice('Gasto registrado correctamente.')
-            }}
-          />
-        )}
-      </Modal>
+      {(activeModal?.kind === 'income' || activeModal?.kind === 'expense') && (
+        <FinanceTransactionFlow
+          key={`${activeModal.kind}:${activeModal.defaultAccountId ?? 'default'}`}
+          kind={activeModal.kind}
+          liquidAccounts={liquidAccounts}
+          projects={projects}
+          defaultDate={now.dateKey}
+          defaultAccountId={activeModal.defaultAccountId}
+          tithePending={titheSummary.pendingBalance}
+          onClose={() => setActiveModal(null)}
+          onSubmitIncome={(input) => {
+            onRecordIncome(input)
+            showNotice(
+              input.subjectToTithe
+                ? 'Ingreso registrado con obligación de diezmo del 10%.'
+                : 'Ingreso registrado correctamente.',
+            )
+          }}
+          onSubmitExpense={(input) => {
+            onRecordExpense(input)
+            showNotice('Gasto registrado correctamente.')
+          }}
+        />
+      )}
 
       <Modal
         isOpen={activeModal?.kind === 'transfer'}
@@ -1030,6 +1019,13 @@ export function FinancePage({
           onClick={() => setActiveModal({ kind: 'account_form', editing: null })}
         >
           ＋ Crear cuenta
+        </button>
+        <button
+          type="button"
+          className="secondary fin-action-chip"
+          onClick={handleExportFinanceBackup}
+        >
+          ↓ Respaldo JSON
         </button>
       </div>
 
