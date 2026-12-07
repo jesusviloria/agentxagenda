@@ -58,6 +58,14 @@ export function useWorkspaceModules() {
     setFinanceState(financeMovementsRepository.getSnapshotBundle())
   }, [])
 
+  const reloadWorkspaceFromStorage = useCallback(() => {
+    setProjects(projectsRepository.listActive())
+    setHabits(habitsRepository.listActiveHabits())
+    setHabitLogs(habitsRepository.listLogs())
+    setNotes(notesRepository.listActive())
+    setFinanceState(financeMovementsRepository.getSnapshotBundle())
+  }, [])
+
   // Proyectos
   const addProject = useCallback((input: ProjectInput): ProjectItem => {
     const created = projectsRepository.create(input)
@@ -275,5 +283,6 @@ export function useWorkspaceModules() {
     recordCreditPurchase,
     recordCreditPayment,
     reverseFinanceMovement,
+    reloadWorkspaceFromStorage,
   }
 }

@@ -1,17 +1,12 @@
-import { useRef, useState } from 'react'
-import type { ChangeEvent, FormEvent } from 'react'
+import { useState } from 'react'
+import type { FormEvent } from 'react'
+import { BackupCenterSection } from '../components/settings/BackupCenterSection'
 import { Card } from '../components/ui/Card'
 import { PageHeader } from '../components/ui/PageHeader'
 import { REMINDER_LEAD_OPTIONS } from '../data/calendars'
 import { PAGE_META } from '../data/mockData'
 import type { EmailAuthStatus } from '../hooks/useAuth'
-import {
-  applyBackupToStorage,
-  buildBackupFile,
-  downloadBackupJson,
-  validateBackupJson,
-} from '../services/backup'
-import type { AgendaBackupFile, BackupSummary } from '../services/backup'
+import type { BackupModuleId } from '../services/backup/backupSchema'
 import {
   activateWebPushSubscription,
   deactivateWebPushSubscription,
@@ -20,6 +15,7 @@ import {
   syncReminderQueueWithBackend,
 } from '../services/notifications'
 import { getCurrentAccessToken } from '../services/supabase'
+import type { ThemeMode } from '../services/theme'
 import type {
   NotificationPreferences,
   QueuedReminderOperation,
@@ -56,17 +52,11 @@ interface SettingsPageProps {
   notificationPrefs: NotificationPreferences
   reminderQueue: QueuedReminderOperation[]
   onUpdateNotificationPrefs: (next: NotificationPreferences) => void
-  onBackupRestored: (backup: AgendaBackupFile) => void
+  onBackupImported: (appliedModules: BackupModuleId[], appliedTheme?: ThemeMode) => void
   onReminderQueueUpdated: () => void
 }
 
 const LEAD_CHOICES = REMINDER_LEAD_OPTIONS.filter((opt) => opt.value !== null)
-
-interface PendingImport {
-  fileName: string
-  backup: AgendaBackupFile
-  summary: BackupSummary
-}
 
 export function SettingsPage({
   auth,
@@ -74,11 +64,10 @@ export function SettingsPage({
   notificationPrefs,
   reminderQueue,
   onUpdateNotificationPrefs,
-  onBackupRestored,
+  onBackupImported,
   onReminderQueueUpdated,
 }: SettingsPageProps) {
   const meta = PAGE_META.settings
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const [loginMethod, setLoginMethod] = useState<'password' | 'otp'>('password')
   const [identifierInput, setIdentifierInput] = useState('')
@@ -89,12 +78,6 @@ export function SettingsPage({
   const [envStatus, setEnvStatus] = useState(() => getPushEnvironmentStatus())
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [isBusy, setIsBusy] = useState(false)
-
-  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null)
-  const [backupMessage, setBackupMessage] = useState<{
-    tone: 'success' | 'error'
-    text: string
-  } | null>(null)
 
   const pendingQueueCount = reminderQueue.filter((item) => !item.synced).length
 
@@ -218,76 +201,6 @@ export function SettingsPage({
       setStatusMessage(result.message)
     } finally {
       setIsBusy(false)
-    }
-  }
-
-  const handleExportBackup = () => {
-    try {
-      const backup = buildBackupFile()
-      const fileName = downloadBackupJson(backup)
-      setPendingImport(null)
-      setBackupMessage({
-        tone: 'success',
-        text: `Copia de seguridad exportada correctamente (${fileName}).`,
-      })
-    } catch {
-      setBackupMessage({
-        tone: 'error',
-        text: 'No se pudo generar el archivo de copia de seguridad.',
-      })
-    }
-  }
-
-  const handleTriggerImport = () => {
-    setBackupMessage(null)
-    fileInputRef.current?.click()
-  }
-
-  const handleImportFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    if (!file) return
-
-    try {
-      const rawText = await file.text()
-      const validation = validateBackupJson(rawText)
-      if (!validation.ok) {
-        setPendingImport(null)
-        setBackupMessage({ tone: 'error', text: validation.error })
-        return
-      }
-
-      setBackupMessage(null)
-      setPendingImport({
-        fileName: file.name,
-        backup: validation.backup,
-        summary: validation.summary,
-      })
-    } catch {
-      setPendingImport(null)
-      setBackupMessage({
-        tone: 'error',
-        text: 'No se pudo leer el archivo seleccionado.',
-      })
-    }
-  }
-
-  const handleConfirmImport = () => {
-    if (!pendingImport) return
-    try {
-      applyBackupToStorage(pendingImport.backup)
-      onBackupRestored(pendingImport.backup)
-      const { tasksCount, eventsCount, calendarsCount, inboxCount } = pendingImport.summary
-      setPendingImport(null)
-      setBackupMessage({
-        tone: 'success',
-        text: `Copia restaurada: ${tasksCount} tareas, ${eventsCount} eventos, ${calendarsCount} calendarios y ${inboxCount} elementos en Inbox.`,
-      })
-    } catch {
-      setBackupMessage({
-        tone: 'error',
-        text: 'Ocurrió un error al guardar los datos importados en el dispositivo.',
-      })
     }
   }
 
@@ -622,73 +535,7 @@ export function SettingsPage({
           </p>
         </Card>
 
-        <Card title="Copia de seguridad local" badge="JSON" narrow>
-          <p className="settings-desc">
-            Respalda o transfiere tus datos antes de cambiar a la URL definitiva de producción.
-            Incluye tareas, eventos, calendarios, colores, Inbox, tema, preferencias y cola local
-            de recordatorios (sin tokens ni claves privadas).
-          </p>
-
-          <div className="settings-actions">
-            <button type="button" className="primary" onClick={handleExportBackup}>
-              Exportar copia de seguridad
-            </button>
-            <button type="button" className="secondary" onClick={handleTriggerImport}>
-              Importar copia de seguridad
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/json,.json"
-              className="sr-only-input"
-              aria-label="Seleccionar archivo JSON de copia de seguridad"
-              onChange={(event) => void handleImportFileChange(event)}
-            />
-          </div>
-
-          {pendingImport && (
-            <div className="backup-confirm" role="alertdialog" aria-label="Confirmar importación">
-              <strong>Confirmar restauración de copia de seguridad</strong>
-              <p>
-                Archivo validado: <code>{pendingImport.fileName}</code>
-              </p>
-              <ul>
-                <li>Tareas: {pendingImport.summary.tasksCount}</li>
-                <li>Eventos: {pendingImport.summary.eventsCount}</li>
-                <li>Calendarios: {pendingImport.summary.calendarsCount}</li>
-                <li>Inbox: {pendingImport.summary.inboxCount}</li>
-                <li>Recordatorios en cola: {pendingImport.summary.remindersCount}</li>
-                <li>Tema: {pendingImport.summary.theme === 'dark' ? 'Oscuro' : 'Claro'}</li>
-              </ul>
-              <p className="backup-warning">
-                Esta acción sobrescribirá los datos locales actuales de este dispositivo.
-              </p>
-              <div className="settings-actions">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setPendingImport(null)}
-                >
-                  Cancelar
-                </button>
-                <button type="button" className="danger-btn" onClick={handleConfirmImport}>
-                  Confirmar importación
-                </button>
-              </div>
-            </div>
-          )}
-
-          {backupMessage && (
-            <p
-              className={
-                backupMessage.tone === 'error' ? 'form-error backup-status' : 'settings-feedback'
-              }
-              role="status"
-            >
-              {backupMessage.text}
-            </p>
-          )}
-        </Card>
+        <BackupCenterSection onImportApplied={onBackupImported} />
 
         <Card title="Preferencias generales" narrow>
           {['Perfil personal', 'Apariencia', 'Preferencias de agenda', 'Privacidad y datos'].map(

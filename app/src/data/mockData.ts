@@ -6,6 +6,20 @@ import type {
   PageMeta,
 } from '../types/agenda'
 
+export const DRAWER_NAV_ITEMS: NavItem[] = [
+  { id: 'home', label: 'HOME', icon: 'home' },
+  { id: 'today', label: 'HOY', icon: 'today' },
+  { id: 'inbox', label: 'INBOX', icon: 'inbox' },
+  { id: 'calendar', label: 'CALENDAR', icon: 'calendar' },
+  { id: 'tasks', label: 'TAREAS', icon: 'tasks' },
+  { id: 'habits', label: 'HÁBITOS', icon: 'habits' },
+  { id: 'notes', label: 'NOTAS', icon: 'notes' },
+  { id: 'finance', label: 'FINANZAS', icon: 'finance' },
+  { id: 'projects', label: 'PROYECTOS', icon: 'projects' },
+  { id: 'agent', label: 'AGENTX', icon: 'agent' },
+  { id: 'settings', label: 'AJUSTES', icon: 'settings' },
+]
+
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'inbox', label: 'Inbox', icon: '↳' },
   { id: 'tasks', label: 'Tareas', icon: '☑' },
@@ -41,6 +55,11 @@ export const SETTINGS_NAV_ITEM: NavItem = {
 }
 
 export const PAGE_META: Record<PageId, PageMeta> = {
+  home: {
+    title: 'Home',
+    subtitle: 'Tu espacio, más simple.',
+    actionLabel: '＋ Capturar',
+  },
   today: {
     title: 'Hoy',
     subtitle: 'Un paso a la vez',

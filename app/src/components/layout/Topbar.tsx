@@ -1,3 +1,4 @@
+import type { RefObject } from 'react'
 import type { ThemeMode } from '../../services/theme'
 
 interface TopbarProps {
@@ -5,9 +6,13 @@ interface TopbarProps {
   searchQuery: string
   theme: ThemeMode
   isOnline: boolean
+  isMenuOpen: boolean
+  menuTriggerRef: RefObject<HTMLButtonElement | null>
+  onOpenMenu: () => void
   onSearchChange: (value: string) => void
   onToggleTheme: () => void
   onQuickCapture: () => void
+  onOpenSettings: () => void
 }
 
 export function Topbar({
@@ -15,28 +20,60 @@ export function Topbar({
   searchQuery,
   theme,
   isOnline,
+  isMenuOpen,
+  menuTriggerRef,
+  onOpenMenu,
   onSearchChange,
   onToggleTheme,
   onQuickCapture,
+  onOpenSettings,
 }: TopbarProps) {
   const isDark = theme === 'dark'
   const themeLabel = isDark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'
 
   return (
     <header className="topbar">
-      <div className="crumb-group">
-        <div className="crumb">
-          Agenda <span className="crumb-sep">/</span> <span>{sectionTitle}</span>
+      <div className="topbar-left">
+        <button
+          ref={menuTriggerRef}
+          type="button"
+          className="menu-trigger"
+          aria-label="Abrir menú"
+          aria-expanded={isMenuOpen}
+          aria-controls="agentx-drawer"
+          onClick={onOpenMenu}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+
+        <div className="topbar-brandmark" aria-hidden="true">
+          A
         </div>
 
-        <span
-          className={`status-pill${isOnline ? '' : ' status-pill--offline'}`}
-          role="status"
-          aria-live="polite"
-        >
-          <span className="status-dot" aria-hidden="true" />
-          {isOnline ? 'En línea' : 'Modo offline'}
-        </span>
+        <div className="topbar-identity">
+          <div className="topbar-title-row">
+            <span className="topbar-title">AGENTX Agenda</span>
+            <span
+              className={`status-dot-badge${isOnline ? '' : ' is-offline'}`}
+              role="status"
+              aria-live="polite"
+              title={isOnline ? 'En línea' : 'Modo offline'}
+            >
+              <span className="status-dot" aria-hidden="true" />
+              <span className="status-dot-text">{isOnline ? 'En línea' : 'Offline'}</span>
+            </span>
+          </div>
+          <div className="topbar-sub">{sectionTitle}</div>
+        </div>
       </div>
 
       <div className="top-actions">
@@ -48,6 +85,7 @@ export function Topbar({
           placeholder="Buscar en tu agenda…"
           aria-label="Buscar en tu agenda"
         />
+
         <button
           type="button"
           className="iconbtn theme-toggle"
@@ -58,8 +96,8 @@ export function Topbar({
         >
           {isDark ? (
             <svg
-              width="16"
-              height="16"
+              width="17"
+              height="17"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -80,8 +118,8 @@ export function Topbar({
             </svg>
           ) : (
             <svg
-              width="16"
-              height="16"
+              width="17"
+              height="17"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -94,11 +132,25 @@ export function Topbar({
             </svg>
           )}
         </button>
-        <button type="button" className="iconbtn" title="Notificaciones" aria-label="Notificaciones">
-          ♧
+
+        <button
+          type="button"
+          className="primary topbar-capture-btn"
+          onClick={onQuickCapture}
+          aria-label="Capturar rápido"
+        >
+          <span aria-hidden="true">＋</span>
+          <span className="topbar-capture-label">Capturar</span>
         </button>
-        <button type="button" className="primary" onClick={onQuickCapture}>
-          ＋ Capturar
+
+        <button
+          type="button"
+          className="topbar-profile"
+          onClick={onOpenSettings}
+          title="Ajustes y cuenta"
+          aria-label="Abrir Ajustes y cuenta"
+        >
+          JV
         </button>
       </div>
     </header>

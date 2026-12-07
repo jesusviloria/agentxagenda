@@ -1,4 +1,5 @@
 export type PageId =
+  | 'home'
   | 'today'
   | 'inbox'
   | 'tasks'

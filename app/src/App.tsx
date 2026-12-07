@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Sidebar } from './components/layout/Sidebar'
 import { Topbar } from './components/layout/Topbar'
 import { CalendarManagerModal } from './components/modals/CalendarManagerModal'
@@ -15,6 +15,7 @@ import { useWorkspaceModules } from './hooks/useWorkspaceModules'
 import { CalendarPage } from './pages/CalendarPage'
 import { FinancePage } from './pages/FinancePage'
 import { HabitsPage } from './pages/HabitsPage'
+import { HomePage } from './pages/HomePage'
 import { InboxPage } from './pages/InboxPage'
 import { NotesPage } from './pages/NotesPage'
 import { PlaceholderPage } from './pages/PlaceholderPage'
@@ -24,10 +25,11 @@ import { TaskDetailPage } from './pages/TaskDetailPage'
 import { TaskFormPage } from './pages/TaskFormPage'
 import { TasksPage } from './pages/TasksPage'
 import { TodayPage } from './pages/TodayPage'
-import type { AgendaBackupFile } from './services/backup'
+import type { BackupModuleId } from './services/backup/backupSchema'
 import { syncReminderQueueWithBackend } from './services/notifications'
 import { agendaStorage } from './services/storage'
 import { getCurrentAccessToken } from './services/supabase'
+import type { ThemeMode } from './services/theme'
 import type {
   CalendarEventInput,
   CalendarEventItem,
@@ -81,7 +83,9 @@ export function App() {
   const { hasUpdate, applyUpdate, dismissUpdate } = useAppUpdate()
   const auth = useAuth()
   const [now, setNow] = useState(() => getBogotaNow())
-  const [activePage, setActivePage] = useState<PageId>('today')
+  const [activePage, setActivePage] = useState<PageId>('home')
+  const [isMenuOpen, setIsMenuOpen] = useState(false)
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCalendarDate, setSelectedCalendarDate] = useState(() => getBogotaNow().dateKey)
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
@@ -291,10 +295,17 @@ export function App() {
     agendaStorage.saveNotificationPrefs(next)
   }
 
-  const handleBackupRestored = (backup: AgendaBackupFile) => {
+  const handleModuleBackupImported = (
+    _appliedModules: BackupModuleId[],
+    appliedTheme?: ThemeMode,
+  ) => {
     reloadFromStorage()
-    setNotificationPrefs(backup.data.notificationPrefs)
-    setThemeMode(backup.data.theme)
+    reloadReminderQueue()
+    workspace.reloadWorkspaceFromStorage()
+    setNotificationPrefs(agendaStorage.loadNotificationPrefs())
+    if (appliedTheme) {
+      setThemeMode(appliedTheme)
+    }
   }
 
   // Navegación de pantallas completas de tareas (CERO modales / pop-ups)
@@ -446,9 +457,22 @@ export function App() {
         : 'Detalle de tarea'
     : PAGE_META[activePage].title
 
+  const handleCloseMenu = useCallback(() => {
+    setIsMenuOpen(false)
+    window.setTimeout(() => {
+      menuTriggerRef.current?.focus({ preventScroll: true })
+    }, 30)
+  }, [])
+
   return (
     <div className="app">
-      <Sidebar activePage={activePage} onSelectPage={handleSelectPage} />
+      <Sidebar
+        isOpen={isMenuOpen}
+        activePage={activePage}
+        userEmail={auth.session?.user?.email ?? null}
+        onClose={handleCloseMenu}
+        onSelectPage={handleSelectPage}
+      />
 
       <main className="main">
         <Topbar
@@ -456,9 +480,13 @@ export function App() {
           searchQuery={searchQuery}
           theme={theme}
           isOnline={isOnline}
+          isMenuOpen={isMenuOpen}
+          menuTriggerRef={menuTriggerRef}
+          onOpenMenu={() => setIsMenuOpen(true)}
           onSearchChange={setSearchQuery}
           onToggleTheme={toggleTheme}
           onQuickCapture={() => setIsCaptureOpen(true)}
+          onOpenSettings={() => handleSelectPage('settings')}
         />
 
         {hasUpdate && (
@@ -553,6 +581,22 @@ export function App() {
           />
         ) : (
           <>
+            {activePage === 'home' && (
+              <HomePage
+                now={now}
+                tasks={tasks}
+                events={events}
+                inboxItems={inboxItems}
+                projects={workspace.projects}
+                habits={workspace.habits}
+                habitLogs={workspace.habitLogs}
+                financeOverview={workspace.financeOverview}
+                onNavigate={handleSelectPage}
+                onCreateTask={() => openCreateTaskScreen(now.dateKey, 'alta', 'home')}
+                onOpenMenu={() => setIsMenuOpen(true)}
+              />
+            )}
+
             {activePage === 'today' && (
               <TodayPage
                 now={now}
@@ -680,7 +724,7 @@ export function App() {
                 notificationPrefs={notificationPrefs}
                 reminderQueue={reminderQueue}
                 onUpdateNotificationPrefs={handleUpdateNotificationPrefs}
-                onBackupRestored={handleBackupRestored}
+                onBackupImported={handleModuleBackupImported}
                 onReminderQueueUpdated={reloadReminderQueue}
               />
             )}
