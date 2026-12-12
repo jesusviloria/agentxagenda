@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
   BACKUP_MODULES_CATALOG,
@@ -9,13 +9,15 @@ import {
   type BackupModuleId,
 } from '../../services/backup/backupSchema'
 import {
-  applyBackupImport,
-  buildFullBackup,
-  buildModuleBackup,
+  applyBackupImportWithEvidence,
+  buildFullBackupWithEvidence,
+  buildModuleBackupWithEvidence,
+  checkPendingImportRecovery,
   downloadBackupFile,
   getLiveModuleRecordCounts,
   loadBackupLastDates,
-  parseAndPreviewBackup,
+  parseAndPreviewBackupWithEvidence,
+  recoverPendingImport,
 } from '../../services/backup/moduleBackupService'
 import type { ThemeMode } from '../../services/theme'
 import { formatTimestampEs } from '../../utils/dateTime'
@@ -44,6 +46,8 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
   )
   const [pendingSession, setPendingSession] = useState<PendingImportSession | null>(null)
   const [confirmReplaceChecked, setConfirmReplaceChecked] = useState(false)
+  const [recoveryPending, setRecoveryPending] = useState(false)
+  const [isRecovering, setIsRecovering] = useState(false)
   const [feedback, setFeedback] = useState<{
     tone: 'success' | 'error'
     text: string
@@ -54,9 +58,50 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     setCounts(getLiveModuleRecordCounts())
   }
 
-  const handleExportFull = () => {
+  useEffect(() => {
+    let active = true
+    void checkPendingImportRecovery().then((status) => {
+      if (active) setRecoveryPending(status.pending)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleRunPendingRecovery = async () => {
+    setIsRecovering(true)
+    setFeedback(null)
     try {
-      const backup = buildFullBackup()
+      const res = await recoverPendingImport()
+      if (!res.ok) {
+        setRecoveryPending(true)
+        setFeedback({
+          tone: 'error',
+          text:
+            res.error ||
+            'No se pudo completar la recuperación del estado anterior. Libera espacio e inténtalo de nuevo.',
+        })
+        return
+      }
+      setRecoveryPending(false)
+      onImportApplied(
+        BACKUP_MODULES_CATALOG.map((m) => m.id),
+      )
+      refreshCounts()
+      setFeedback({
+        tone: 'success',
+        text: res.committedCleanupCompleted
+          ? 'Limpieza final de una importación ya confirmada completada correctamente (sin revertir datos).'
+          : `Recuperación completada: se restauraron ${res.restoredLocalKeys} claves locales y ${res.restoredEvidenceCount} evidencias previas.`,
+      })
+    } finally {
+      setIsRecovering(false)
+    }
+  }
+
+  const handleExportFull = async () => {
+    try {
+      const backup = await buildFullBackupWithEvidence()
       const { fileName, lastDates: nextDates } = downloadBackupFile(backup)
       setLastDates(nextDates)
       refreshCounts()
@@ -72,9 +117,9 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     }
   }
 
-  const handleExportModule = (moduleId: BackupModuleId) => {
+  const handleExportModule = async (moduleId: BackupModuleId) => {
     try {
-      const backup = buildModuleBackup(moduleId)
+      const backup = await buildModuleBackupWithEvidence(moduleId)
       const { fileName, lastDates: nextDates } = downloadBackupFile(backup)
       setLastDates(nextDates)
       refreshCounts()
@@ -91,6 +136,13 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
   }
 
   const handleTriggerImport = (target: BackupModuleId | 'full') => {
+    if (recoveryPending) {
+      setFeedback({
+        tone: 'error',
+        text: 'Primero debes completar la recuperación de la importación anterior interrumpida antes de importar un nuevo respaldo.',
+      })
+      return
+    }
     importTargetRef.current = target
     setFeedback(null)
     setConfirmReplaceChecked(false)
@@ -105,7 +157,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     try {
       const rawJson = await file.text()
       const expectedTarget = importTargetRef.current
-      const result = parseAndPreviewBackup(rawJson, expectedTarget, 'merge')
+      const result = await parseAndPreviewBackupWithEvidence(rawJson, expectedTarget, 'merge')
       if (!result.ok) {
         setPendingSession(null)
         setFeedback({
@@ -133,9 +185,9 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     }
   }
 
-  const handleStrategyChange = (nextStrategy: BackupImportStrategy) => {
+  const handleStrategyChange = async (nextStrategy: BackupImportStrategy) => {
     if (!pendingSession || pendingSession.strategy === nextStrategy) return
-    const recalculated = parseAndPreviewBackup(
+    const recalculated = await parseAndPreviewBackupWithEvidence(
       pendingSession.rawJson,
       pendingSession.expectedTarget,
       nextStrategy,
@@ -156,13 +208,16 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     })
   }
 
-  const handleConfirmImport = () => {
+  const handleConfirmImport = async () => {
     if (!pendingSession) return
     if (pendingSession.strategy === 'replace' && !confirmReplaceChecked) return
 
-    const result = applyBackupImport(pendingSession.preview)
+    const result = await applyBackupImportWithEvidence(pendingSession.preview)
     if (!result.ok) {
       setPendingSession(null)
+      if (result.recoveryRequired) {
+        setRecoveryPending(true)
+      }
       setFeedback({
         tone: 'error',
         text: result.error || 'La importación falló y se restauró el estado anterior.',
@@ -184,8 +239,10 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
     setFeedback({
       tone: 'success',
       text: `Importación aplicada (${strategy === 'merge' ? 'Fusión' : 'Reemplazo'}) en ${scopeLabel}: ${totals.newRecords} nuevos, ${totals.updatedFromImport} actualizados, ${totals.keptLocalConflicts} conflictos conservando local${
-        result.preImportBackupSaved ? '. Se guardó respaldo automático previo.' : '.'
-      }`,
+        result.evidenceImportedCount > 0
+          ? `, ${result.evidenceImportedCount} evidencias restauradas`
+          : ''
+      }${result.preImportBackupSaved ? '. Se guardó respaldo automático previo.' : '.'}`,
     })
   }
 
@@ -200,6 +257,28 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
         contraseñas, tokens y claves privadas nunca se incluyen en los archivos JSON.
       </p>
 
+      {recoveryPending && (
+        <div
+          className="form-error backup-status"
+          role="alert"
+          style={{ marginTop: 12, marginBottom: 14, flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}
+        >
+          <strong>Recuperación pendiente detectada</strong>
+          <span>
+            Una importación anterior fue interrumpida o no pudo revertirse por completo. Restaura el
+            estado anterior antes de iniciar otra importación.
+          </span>
+          <button
+            type="button"
+            className="primary tiny"
+            disabled={isRecovering}
+            onClick={() => void handleRunPendingRecovery()}
+          >
+            {isRecovering ? 'Recuperando...' : 'Recuperar estado anterior'}
+          </button>
+        </div>
+      )}
+
       {/* Acción destacada: Respaldo completo */}
       <div className="backup-full-banner">
         <div className="backup-full-info">
@@ -212,7 +291,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
           </span>
         </div>
         <div className="backup-row-actions">
-          <button type="button" className="primary" onClick={handleExportFull}>
+          <button type="button" className="primary" onClick={() => void handleExportFull()}>
             Exportar todo
           </button>
           <button
@@ -275,7 +354,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
                 <button
                   type="button"
                   className="secondary tiny"
-                  onClick={() => handleExportModule(mod.id)}
+                  onClick={() => void handleExportModule(mod.id)}
                   aria-label={`Exportar respaldo de ${mod.label}`}
                 >
                   Exportar
@@ -336,7 +415,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
                   <button
                     type="button"
                     className={`segmented-btn${pendingSession.strategy === 'merge' ? ' active' : ''}`}
-                    onClick={() => handleStrategyChange('merge')}
+                    onClick={() => void handleStrategyChange('merge')}
                   >
                     Fusionar (seguro)
                   </button>
@@ -345,7 +424,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
                     className={`segmented-btn${
                       pendingSession.strategy === 'replace' ? ' active' : ''
                     }`}
-                    onClick={() => handleStrategyChange('replace')}
+                    onClick={() => void handleStrategyChange('replace')}
                   >
                     Reemplazar (avanzado)
                   </button>
@@ -492,7 +571,7 @@ export function BackupCenterSection({ onImportApplied }: BackupCenterSectionProp
                 type="button"
                 className={pendingSession.strategy === 'replace' ? 'danger-btn' : 'primary'}
                 disabled={pendingSession.strategy === 'replace' && !confirmReplaceChecked}
-                onClick={handleConfirmImport}
+                onClick={() => void handleConfirmImport()}
               >
                 {pendingSession.strategy === 'replace'
                   ? 'Confirmar reemplazo'

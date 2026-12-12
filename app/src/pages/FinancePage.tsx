@@ -5,6 +5,7 @@ import {
   CreditPurchaseModalForm,
   MovementDetailModalContent,
   OpeningBalanceModalForm,
+  OpeningTitheModalForm,
   TitheSettlementModalForm,
   TransferModalForm,
 } from '../components/finance/FinanceModals'
@@ -15,9 +16,13 @@ import { PageHeader } from '../components/ui/PageHeader'
 import { PAGE_META } from '../data/mockData'
 import {
   FINANCE_ACCOUNT_TYPE_LABELS,
+  FINANCE_GMF_STATUS_LABELS,
+  FINANCE_GMF_STATUS_SHORT_LABELS,
+  formatGmfRateLabel,
   isCreditAccountType,
   isLiquidAccountType,
   isTitheAccountType,
+  normalizeGmfConfig,
   TITHE_ACCOUNT_ID,
 } from '../services/repositories/financeAccountsRepository'
 import {
@@ -38,14 +43,20 @@ import {
 } from '../services/repositories/financeMovementsRepository'
 import { downloadFinanceBackupJson } from '../services/repositories/financeSyncQueue'
 import type {
+  CreateOpeningTitheInput,
+  UpdateOpeningTithePatch,
+} from '../services/repositories/titheRepository'
+import type {
   FinanceAccount,
   FinanceAccountInput,
   FinanceAccountSnapshot,
   FinanceDashboardOverview,
+  FinanceGmfConfig,
   FinanceMovementItem,
   FinanceMovementType,
   FinancePeriod,
   ProjectItem,
+  TitheObligationProgress,
   TitheSummary,
 } from '../types/agenda'
 import type { BogotaNow } from '../utils/dateTime'
@@ -65,7 +76,7 @@ interface FinancePageProps {
       Pick<
         FinanceAccount,
         'name' | 'institution' | 'creditLimit' | 'allowNegative' | 'allowOverdraft'
-      >
+      > & { gmfConfig?: Partial<FinanceGmfConfig> }
     >,
   ) => void
   onSetOpeningBalance: (accountId: string, amount: number, dateKey: string, notes?: string) => void
@@ -77,13 +88,17 @@ interface FinancePageProps {
   onRecordCreditPurchase: (input: RecordCreditPurchaseInput) => void
   onRecordCreditPayment: (input: RecordCreditPaymentInput) => void
   onReverseMovement: (movementId: string, dateKey: string, reason?: string) => void
+  onCreateOpeningTithe: (input: CreateOpeningTitheInput) => void
+  onUpdateOpeningTithe: (id: string, patch: UpdateOpeningTithePatch) => void
+  onReverseOpeningTithe: (id: string) => void
 }
 
 type ActiveModal =
   | { kind: 'income'; defaultAccountId?: string }
   | { kind: 'expense'; defaultAccountId?: string }
   | { kind: 'transfer'; defaultSourceId?: string }
-  | { kind: 'tithe_settlement' }
+  | { kind: 'tithe_settlement'; defaultObligationId?: string }
+  | { kind: 'opening_tithe'; editing: TitheObligationProgress | null }
   | { kind: 'credit_purchase'; defaultCardId?: string }
   | { kind: 'credit_payment'; defaultCardId?: string }
   | { kind: 'account_form'; editing: FinanceAccountSnapshot | null }
@@ -145,6 +160,9 @@ export function FinancePage({
   onRecordCreditPurchase,
   onRecordCreditPayment,
   onReverseMovement,
+  onCreateOpeningTithe,
+  onUpdateOpeningTithe,
+  onReverseOpeningTithe,
 }: FinancePageProps) {
   const meta = PAGE_META.finance
 
@@ -289,6 +307,9 @@ export function FinancePage({
             {m.type === 'income' && m.subjectToTithe && !m.reversedByMovementId && (
               <span className="fin-type-pill fin-type-pill--tithe_badge">Diezmo 10%</span>
             )}
+            {(m.gmfAmount ?? 0) > 0 && !m.reversedByMovementId && m.type !== 'reversal' && (
+              <span className="tag">GMF {formatCurrencyCOP(m.gmfAmount ?? 0)}</span>
+            )}
             {m.reversedByMovementId && (
               <span className="fin-type-pill fin-type-pill--reversed">Revertido</span>
             )}
@@ -340,6 +361,13 @@ export function FinancePage({
         <div className="task-screen-nav-actions">
           <button
             type="button"
+            className="secondary"
+            onClick={() => setActiveModal({ kind: 'opening_tithe', editing: null })}
+          >
+            ＋ Saldo inicial pendiente
+          </button>
+          <button
+            type="button"
             className="primary"
             disabled={titheSummary.pendingBalance <= 0}
             onClick={() => setActiveModal({ kind: 'tithe_settlement' })}
@@ -360,30 +388,40 @@ export function FinancePage({
           <div className="mod-hero-title-group">
             <div className="mod-badges-row">
               <span className="fin-type-pill fin-type-pill--tithe_settlement">
-                Obligación especial · No es dinero disponible
+                Dinero comprometido · No disponible para gastos
               </span>
             </div>
             <h1 className="mod-detail-title">Diezmo</h1>
             <p className="mod-detail-subtitle">
-              Administra tus obligaciones del 10% generadas por ingresos sujetos a diezmo y sus
-              liquidaciones totales o parciales.
+              Administra tus obligaciones anteriores a AGENTX y los diezmos del 10% generados por
+              ingresos, con abonos parciales, pagos totales e historial completo.
             </p>
           </div>
           <div className="mod-kpi-row">
             <div className="mod-kpi-box">
-              <span className="mod-kpi-label">Generado</span>
-              <strong>{formatCurrencyCOP(titheSummary.totalGenerated)}</strong>
-            </div>
-            <div className="mod-kpi-box">
-              <span className="mod-kpi-label">Liquidado</span>
-              <strong className="fin-val-income">
-                {formatCurrencyCOP(titheSummary.totalSettled)}
+              <span className="mod-kpi-label">Pendiente total</span>
+              <strong className="fin-val-tithe">
+                {formatCurrencyCOP(titheSummary.pendingBalance)}
               </strong>
             </div>
             <div className="mod-kpi-box">
-              <span className="mod-kpi-label">Pendiente</span>
-              <strong className="fin-val-tithe">
-                {formatCurrencyCOP(titheSummary.pendingBalance)}
+              <span className="mod-kpi-label">Anteriores a AGENTX</span>
+              <strong>{formatCurrencyCOP(titheSummary.openingPendingTotal)}</strong>
+              <span className="task-meta">
+                Orig: {formatCurrencyCOP(titheSummary.openingOriginalTotal)}
+              </span>
+            </div>
+            <div className="mod-kpi-box">
+              <span className="mod-kpi-label">Generados en AGENTX</span>
+              <strong>{formatCurrencyCOP(titheSummary.incomePendingTotal)}</strong>
+              <span className="task-meta">
+                Gen: {formatCurrencyCOP(titheSummary.incomeGeneratedTotal)}
+              </span>
+            </div>
+            <div className="mod-kpi-box">
+              <span className="mod-kpi-label">Total abonado</span>
+              <strong className="fin-val-income">
+                {formatCurrencyCOP(titheSummary.totalSettled)}
               </strong>
             </div>
           </div>
@@ -392,59 +430,188 @@ export function FinancePage({
 
       <div className="grid">
         <Card
-          title="Ingresos que generaron diezmo"
-          badge={`${titheSummary.activeObligationsCount} activos`}
+          title="Obligaciones de diezmo"
+          badge={`${titheSummary.pendingObligationsCount} pend. · ${titheSummary.paidOffObligationsCount} pagadas`}
         >
-          {titheSummary.obligations.length > 0 ? (
+          {titheSummary.obligationProgress.length > 0 ? (
             <div className="fin-movement-list">
-              {titheSummary.obligations.map((obl) => {
+              {titheSummary.obligationProgress.map((prog) => {
+                const obl = prog.obligation
                 const acc = obl.accountId ? accountsMap.get(obl.accountId) : null
+                const isOpening = prog.origin === 'opening_balance'
                 return (
                   <div
                     key={obl.id}
                     className={`fin-tithe-row${obl.status === 'reversed' ? ' is-reversed' : ''}`}
+                    style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
                   >
-                    <div className="fin-movement-left">
-                      <div className="fin-movement-badges">
-                        <span className="fin-type-pill fin-type-pill--income">10% sobre ingreso</span>
-                        {obl.status === 'reversed' && (
-                          <span className="fin-type-pill fin-type-pill--reversed">Revertido</span>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'flex-start',
+                        gap: 10,
+                      }}
+                    >
+                      <div className="fin-movement-left">
+                        <div className="fin-movement-badges">
+                          {isOpening ? (
+                            <span className="fin-type-pill fin-type-pill--opening_balance">
+                              Anterior a AGENTX
+                            </span>
+                          ) : (
+                            <span className="fin-type-pill fin-type-pill--income">
+                              10% sobre ingreso
+                            </span>
+                          )}
+                          {obl.status === 'reversed' ? (
+                            <span className="fin-type-pill fin-type-pill--reversed">Revertido</span>
+                          ) : prog.isPaidOff ? (
+                            <span className="fin-type-pill fin-type-pill--income">Pagada</span>
+                          ) : (
+                            <span className="fin-type-pill fin-type-pill--tithe_badge">
+                              Pendiente {formatCurrencyCOP(prog.pendingAmount)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="fin-movement-title">{obl.description}</div>
+                        <div className="fin-movement-meta">
+                          <span>{formatShortDueDate(obl.date, now.dateKey)}</span>
+                          {obl.periodLabel && (
+                            <>
+                              <span>·</span>
+                              <span>Período: {obl.periodLabel}</span>
+                            </>
+                          )}
+                          {acc && (
+                            <>
+                              <span>·</span>
+                              <span>{acc.name}</span>
+                            </>
+                          )}
+                          {!isOpening && (
+                            <>
+                              <span>·</span>
+                              <span>Bruto {formatCurrencyCOP(obl.grossIncomeAmount)}</span>
+                            </>
+                          )}
+                          <span>·</span>
+                          <span>Original {formatCurrencyCOP(prog.originalAmount)}</span>
+                          <span>·</span>
+                          <span>Abonado {formatCurrencyCOP(prog.settledAmount)}</span>
+                        </div>
+                        {obl.notes && (
+                          <span className="task-meta" style={{ marginTop: 2 }}>
+                            {obl.notes}
+                          </span>
                         )}
                       </div>
-                      <div className="fin-movement-title">{obl.description}</div>
-                      <div className="fin-movement-meta">
-                        <span>{formatShortDueDate(obl.date, now.dateKey)}</span>
-                        {acc && (
-                          <>
-                            <span>·</span>
-                            <span>{acc.name}</span>
-                          </>
-                        )}
-                        <span>·</span>
-                        <span>Bruto {formatCurrencyCOP(obl.grossIncomeAmount)}</span>
-                        <span>·</span>
-                        <span>Neto 90%: {formatCurrencyCOP(obl.netIncomeAmount)}</span>
+                      <div className="fin-movement-right">
+                        <strong
+                          className={`fin-entry-amount ${
+                            prog.isPaidOff ? 'fin-val-income' : 'fin-val-tithe'
+                          }`}
+                        >
+                          {formatCurrencyCOP(
+                            obl.status === 'reversed' ? prog.originalAmount : prog.pendingAmount,
+                          )}
+                        </strong>
+                        <span className="task-meta">
+                          {obl.status === 'reversed'
+                            ? 'Revertida'
+                            : prog.isPaidOff
+                              ? 'Saldada'
+                              : 'Pendiente'}
+                        </span>
                       </div>
                     </div>
-                    <div className="fin-movement-right">
-                      <strong className="fin-entry-amount fin-val-tithe">
-                        +{formatCurrencyCOP(obl.titheAmount)}
-                      </strong>
-                    </div>
+
+                    {prog.allocations.length > 0 && (
+                      <div
+                        className="task-meta"
+                        style={{
+                          borderTop: '1px solid var(--border)',
+                          paddingTop: 6,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 2,
+                        }}
+                      >
+                        <strong>Historial de abonos ({prog.allocations.length}):</strong>
+                        {prog.allocations.slice(0, 4).map((alloc) => (
+                          <span key={`${obl.id}:${alloc.settlementId}`}>
+                            · {formatShortDueDate(alloc.date, now.dateKey)} —{' '}
+                            {formatCurrencyCOP(alloc.appliedAmount)} (
+                            {alloc.directed ? 'dirigido' : 'FIFO'})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {obl.status === 'active' && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {prog.pendingAmount > 0 && (
+                          <button
+                            type="button"
+                            className="secondary tiny"
+                            onClick={() =>
+                              setActiveModal({
+                                kind: 'tithe_settlement',
+                                defaultObligationId: obl.id,
+                              })
+                            }
+                          >
+                            Abonar a esta
+                          </button>
+                        )}
+                        {isOpening && (
+                          <button
+                            type="button"
+                            className="secondary tiny"
+                            onClick={() =>
+                              setActiveModal({ kind: 'opening_tithe', editing: prog })
+                            }
+                          >
+                            Editar
+                          </button>
+                        )}
+                        {isOpening && prog.settledAmount === 0 && (
+                          <button
+                            type="button"
+                            className="danger-btn tiny"
+                            onClick={() => {
+                              try {
+                                onReverseOpeningTithe(obl.id)
+                                showNotice('Obligación inicial revertida en el historial.')
+                              } catch (err) {
+                                showNotice(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'No se pudo revertir la obligación.',
+                                )
+                              }
+                            }}
+                          >
+                            Revertir
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )
               })}
             </div>
           ) : (
             <div className="empty" style={{ padding: '24px 12px' }}>
-              <strong>Sin obligaciones generadas aún</strong>
-              Al registrar un ingreso y marcar «Sí» en diezmo, el 10% aparecerá aquí automáticamente.
+              <strong>Sin obligaciones registradas aún</strong>
+              Registra un saldo inicial anterior a AGENTX o marca «Sí» en diezmo al registrar un
+              ingreso.
             </div>
           )}
         </Card>
 
         <Card
-          title="Historial de liquidaciones"
+          title="Historial de abonos y liquidaciones"
           badge={`${titheSummary.settlementsCount} confirmadas`}
         >
           {titheSummary.settlements.length > 0 ? (
@@ -453,8 +620,8 @@ export function FinancePage({
             </div>
           ) : (
             <div className="empty" style={{ padding: '24px 12px' }}>
-              <strong>Aún no hay liquidaciones</strong>
-              Usa «Liquidar diezmo» para pagar total o parcialmente tu obligación pendiente.
+              <strong>Aún no hay abonos registrados</strong>
+              Usa «Liquidar diezmo» para pagar total o parcialmente tus obligaciones pendientes.
             </div>
           )}
         </Card>
@@ -566,12 +733,24 @@ export function FinancePage({
                 <span className="tag">{FINANCE_ACCOUNT_TYPE_LABELS[account.type]}</span>
                 {account.institution && <span className="tag">{account.institution}</span>}
                 <span className="tag">{account.currency}</span>
+                {!isCredit && (
+                  <span className="tag">
+                    {FINANCE_GMF_STATUS_SHORT_LABELS[normalizeGmfConfig(account.gmfConfig).status]}
+                  </span>
+                )}
               </div>
               <h1 className="mod-detail-title">{account.name}</h1>
               <p className="mod-detail-subtitle">
                 {isCredit
                   ? `Cupo total ${formatCurrencyCOP(account.creditLimit)} · Utilización ${account.creditUtilizationPercent}%`
-                  : `Saldo inicial registrado: ${formatCurrencyCOP(account.openingBalance)}`}
+                  : (() => {
+                      const gmf = normalizeGmfConfig(account.gmfConfig)
+                      const gmfText =
+                        gmf.status === 'active'
+                          ? `GMF activo (${formatGmfRateLabel(gmf.rate)})`
+                          : FINANCE_GMF_STATUS_LABELS[gmf.status]
+                      return `Saldo inicial: ${formatCurrencyCOP(account.openingBalance)} · ${gmfText}`
+                    })()}
               </p>
             </div>
 
@@ -765,10 +944,39 @@ export function FinancePage({
             liquidAccounts={liquidAccounts}
             titheSummary={titheSummary}
             defaultDate={now.dateKey}
+            defaultObligationId={activeModal.defaultObligationId}
             onClose={() => setActiveModal(null)}
             onSubmit={(input) => {
               onRecordTitheSettlement(input)
-              showNotice('Liquidación de diezmo registrada correctamente.')
+              showNotice('Abono de diezmo registrado correctamente.')
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={activeModal?.kind === 'opening_tithe'}
+        title={
+          activeModal?.kind === 'opening_tithe' && activeModal.editing
+            ? 'Editar obligación inicial de diezmo'
+            : 'Registrar saldo inicial de diezmo pendiente'
+        }
+        onClose={() => setActiveModal(null)}
+      >
+        {activeModal?.kind === 'opening_tithe' && (
+          <OpeningTitheModalForm
+            editingProgress={activeModal.editing}
+            defaultDate={now.dateKey}
+            onClose={() => setActiveModal(null)}
+            onCreate={(input) => {
+              onCreateOpeningTithe(input)
+              showNotice(
+                'Obligación inicial de diezmo registrada como dinero comprometido (sin crear ingreso).',
+              )
+            }}
+            onUpdate={(id, patch) => {
+              onUpdateOpeningTithe(id, patch)
+              showNotice('Obligación inicial de diezmo actualizada.')
             }}
           />
         )}
@@ -1061,7 +1269,9 @@ export function FinancePage({
                       {acc.institution ? ` · ${acc.institution}` : ''}
                     </span>
                   </div>
-                  <span className="tag">{acc.currency}</span>
+                  <span className="tag">
+                    {FINANCE_GMF_STATUS_SHORT_LABELS[normalizeGmfConfig(acc.gmfConfig).status]}
+                  </span>
                 </div>
                 <div
                   className={`fin-account-balance${
@@ -1135,6 +1345,13 @@ export function FinancePage({
                 </div>
               </div>
               <div className="fin-account-quick">
+                <button
+                  type="button"
+                  className="secondary tiny"
+                  onClick={() => setActiveModal({ kind: 'opening_tithe', editing: null })}
+                >
+                  ＋ Saldo anterior
+                </button>
                 <button
                   type="button"
                   className="secondary tiny"
@@ -1272,8 +1489,9 @@ export function FinancePage({
             {formatCurrencyCOP(report.totalExpense)}
           </strong>
           <span className="task-meta">
-            {report.expenseCount} {report.expenseCount === 1 ? 'gasto' : 'gastos'} (incluye compras
-            con tarjeta; sin duplicar pagos ni transferencias)
+            {report.expenseCount} {report.expenseCount === 1 ? 'gasto' : 'gastos'} (sin duplicar
+            pagos ni transferencias)
+            {report.totalGmf > 0 ? ` · GMF período: ${formatCurrencyCOP(report.totalGmf)}` : ''}
           </span>
         </div>
 

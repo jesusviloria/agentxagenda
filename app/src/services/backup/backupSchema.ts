@@ -10,11 +10,16 @@ import type {
   InboxItem,
   NoteItem,
   NotificationPreferences,
+  ProjectDevSessionRecord,
+  ProjectEvidenceBackupBlob,
+  ProjectHistoryEvent,
   ProjectItem,
+  ProjectLogEntry,
   QueuedReminderOperation,
   TaskItem,
   TaskSyncQueueItem,
   TitheObligationItem,
+  TitheSettlementAllocation,
 } from '../../types/agenda'
 import type { ThemeMode } from '../theme'
 
@@ -66,9 +71,15 @@ export const BACKUP_MODULES_CATALOG: BackupModuleDescriptor[] = [
   },
   {
     id: 'projects',
-    label: 'Proyectos y tareas asociadas',
-    description: 'Proyectos, subproyectos, siguientes acciones y tareas vinculadas.',
-    storageKeys: ['agenda_agentx_projects_v1', 'agenda_agentx_tasks_v1'],
+    label: 'Proyectos, Bitácora y tareas asociadas',
+    description: 'Proyectos, subproyectos, Bitácora, sesiones IA, evidencias y tareas vinculadas.',
+    storageKeys: [
+      'agenda_agentx_projects_v1',
+      'agenda_agentx_tasks_v1',
+      'agenda_agentx_project_logs_v1',
+      'agenda_agentx_project_sessions_v1',
+      'agenda_agentx_project_history_v1',
+    ],
   },
   {
     id: 'habits',
@@ -124,6 +135,11 @@ export interface CalendarBackupRecords {
 export interface ProjectsBackupRecords {
   projects: ProjectItem[]
   associatedTasks: TaskItem[]
+  projectLogs?: ProjectLogEntry[]
+  devSessions?: ProjectDevSessionRecord[]
+  projectHistory?: ProjectHistoryEvent[]
+  /** Solo presente en archivos JSON exportados (nunca se guarda base64 en localStorage) */
+  evidenceImages?: ProjectEvidenceBackupBlob[]
 }
 
 export interface HabitsBackupRecords {
@@ -341,6 +357,7 @@ export function isValidTaskRecord(value: unknown): value is TaskItem {
     isOptionalString(value.deletedAt) &&
     isOptionalString(value.projectId) &&
     (value.isNextAction === undefined || typeof value.isNextAction === 'boolean') &&
+    isOptionalString(value.projectLogEntryId) &&
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number')
@@ -451,6 +468,37 @@ export function isValidNoteRecord(value: unknown): value is NoteItem {
   )
 }
 
+function isValidGmfStatusValue(value: unknown): boolean {
+  return (
+    value === 'unconfigured' ||
+    value === 'active' ||
+    value === 'exempt' ||
+    value === 'disabled'
+  )
+}
+
+function isValidGmfConfigValue(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (!isValidGmfStatusValue(value.status)) return false
+  if (
+    value.rate !== undefined &&
+    (typeof value.rate !== 'number' || !Number.isFinite(value.rate) || value.rate < 0 || value.rate > 0.1)
+  ) {
+    return false
+  }
+  if (value.applyToTransfers !== undefined && typeof value.applyToTransfers !== 'boolean') return false
+  if (
+    value.applyToTitheSettlements !== undefined &&
+    typeof value.applyToTitheSettlements !== 'boolean'
+  ) {
+    return false
+  }
+  if (value.applyToCreditPayments !== undefined && typeof value.applyToCreditPayments !== 'boolean') {
+    return false
+  }
+  return true
+}
+
 export function isValidFinanceAccountRecord(value: unknown): value is FinanceAccount {
   if (!isRecord(value)) return false
   const typeValid =
@@ -475,10 +523,34 @@ export function isValidFinanceAccountRecord(value: unknown): value is FinanceAcc
     Number.isFinite(value.creditUsed) &&
     typeof value.currency === 'string' &&
     typeof value.isActive === 'boolean' &&
+    (value.gmfConfig === undefined || isValidGmfConfigValue(value.gmfConfig)) &&
     typeof value.createdAt === 'string' &&
     typeof value.updatedAt === 'string' &&
     isOptionalString(value.deletedAt)
   )
+}
+
+export function isValidTitheAllocationsValue(
+  value: unknown,
+): value is TitheSettlementAllocation[] {
+  if (!Array.isArray(value)) return false
+  for (const item of value) {
+    if (!isRecord(item)) return false
+    if (typeof item.obligationId !== 'string' || item.obligationId.trim().length === 0) {
+      return false
+    }
+    if (
+      typeof item.amount !== 'number' ||
+      !Number.isFinite(item.amount) ||
+      item.amount <= 0
+    ) {
+      return false
+    }
+    if (item.mode !== 'directed' && item.mode !== 'fifo') {
+      return false
+    }
+  }
+  return true
 }
 
 export function isValidFinanceMovementRecord(value: unknown): value is FinanceMovementItem {
@@ -502,6 +574,18 @@ export function isValidFinanceMovementRecord(value: unknown): value is FinanceMo
     value.amount >= 0 &&
     typeof value.category === 'string' &&
     typeof value.date === 'string' &&
+    (value.titheObligationId === undefined ||
+      value.titheObligationId === null ||
+      (typeof value.titheObligationId === 'string' && value.titheObligationId.trim().length > 0)) &&
+    (value.titheAllocations === undefined || isValidTitheAllocationsValue(value.titheAllocations)) &&
+    (value.gmfAmount === undefined ||
+      (typeof value.gmfAmount === 'number' && Number.isFinite(value.gmfAmount) && value.gmfAmount >= 0)) &&
+    (value.gmfRateApplied === undefined ||
+      (typeof value.gmfRateApplied === 'number' &&
+        Number.isFinite(value.gmfRateApplied) &&
+        value.gmfRateApplied >= 0 &&
+        value.gmfRateApplied <= 0.1)) &&
+    (value.gmfStatusAtTime === undefined || isValidGmfStatusValue(value.gmfStatusAtTime)) &&
     typeof value.createdAt === 'string' &&
     typeof value.updatedAt === 'string' &&
     isOptionalString(value.deletedAt)
@@ -511,11 +595,21 @@ export function isValidFinanceMovementRecord(value: unknown): value is FinanceMo
 export function isValidTitheObligationRecord(value: unknown): value is TitheObligationItem {
   if (!isRecord(value)) return false
   const statusValid = value.status === 'active' || value.status === 'reversed'
+  const originValid =
+    value.origin === undefined ||
+    value.origin === 'income' ||
+    value.origin === 'opening_balance'
+  if (!originValid) return false
+
+  const isOpening = value.origin === 'opening_balance'
+  const sourceValid = isOpening
+    ? value.sourceMovementId === null
+    : typeof value.sourceMovementId === 'string' && value.sourceMovementId.trim().length > 0
+
   return (
     typeof value.id === 'string' &&
     value.id.trim().length > 0 &&
-    typeof value.sourceMovementId === 'string' &&
-    value.sourceMovementId.trim().length > 0 &&
+    sourceValid &&
     (value.accountId === null || typeof value.accountId === 'string') &&
     typeof value.grossIncomeAmount === 'number' &&
     Number.isFinite(value.grossIncomeAmount) &&
@@ -528,6 +622,9 @@ export function isValidTitheObligationRecord(value: unknown): value is TitheObli
     value.netIncomeAmount >= 0 &&
     typeof value.date === 'string' &&
     typeof value.description === 'string' &&
+    isOptionalString(value.periodLabel) &&
+    isOptionalString(value.notes) &&
+    isOptionalString(value.idempotencyKey) &&
     statusValid &&
     typeof value.createdAt === 'string' &&
     typeof value.updatedAt === 'string' &&
@@ -619,6 +716,172 @@ export function isValidPreSyncBackupString(value: unknown): value is string {
   } catch {
     return false
   }
+}
+
+export const ALLOWED_BACKUP_EVIDENCE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+])
+
+export const MAX_BACKUP_EVIDENCE_IMAGE_BYTES = 450 * 1024 // 450 KB reales decodificados
+
+const EVIDENCE_DATA_URL_REGEX = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/
+
+function decodeBase64ToBytes(base64: string): Uint8Array | null {
+  if (base64.length === 0 || base64.length % 4 !== 0) return null
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(base64)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i)
+      }
+      return bytes
+    }
+    const maybeBuffer = (globalThis as { Buffer?: { from: (s: string, enc: string) => Uint8Array } })
+      .Buffer
+    if (maybeBuffer) {
+      const buf = maybeBuffer.from(base64, 'base64')
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function hasValidImageMagicHeader(mimeType: string, bytes: Uint8Array): boolean {
+  if (bytes.length < 12) return false
+  if (mimeType === 'image/png') {
+    return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+  }
+  if (mimeType === 'image/jpeg') {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+  }
+  if (mimeType === 'image/gif') {
+    return bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    )
+  }
+  return false
+}
+
+export function validateEvidenceBackupBlob(
+  value: unknown,
+): { ok: true; decodedBytes: number } | { ok: false; reason: string } {
+  if (!isRecord(value)) {
+    return { ok: false, reason: 'estructura inválida (no es un objeto).' }
+  }
+  if (typeof value.id !== 'string' || value.id.trim().length === 0) {
+    return { ok: false, reason: 'falta un identificador válido (id).' }
+  }
+  if (typeof value.entryId !== 'string' || value.entryId.trim().length === 0) {
+    return { ok: false, reason: 'falta la referencia al registro de Bitácora (entryId).' }
+  }
+  if (typeof value.projectId !== 'string' || value.projectId.trim().length === 0) {
+    return { ok: false, reason: 'falta la referencia al proyecto (projectId).' }
+  }
+  if (typeof value.fileName !== 'string' || value.fileName.trim().length === 0) {
+    return { ok: false, reason: 'falta el nombre de archivo (fileName).' }
+  }
+  if (typeof value.createdAt !== 'string' || value.createdAt.trim().length === 0) {
+    return { ok: false, reason: 'falta la fecha de creación (createdAt).' }
+  }
+  if (
+    typeof value.sizeBytes !== 'number' ||
+    !Number.isFinite(value.sizeBytes) ||
+    value.sizeBytes <= 0 ||
+    value.sizeBytes > MAX_BACKUP_EVIDENCE_IMAGE_BYTES
+  ) {
+    return {
+      ok: false,
+      reason: `el tamaño declarado (${String(value.sizeBytes)}) debe estar entre 1 B y 450 KB.`,
+    }
+  }
+  if (typeof value.mimeType !== 'string') {
+    return { ok: false, reason: 'falta el tipo MIME.' }
+  }
+  const declaredMime = value.mimeType.trim().toLowerCase()
+  if (!ALLOWED_BACKUP_EVIDENCE_MIME_TYPES.has(declaredMime)) {
+    return {
+      ok: false,
+      reason: `tipo MIME no permitido ("${value.mimeType}"). Solo se aceptan PNG, JPEG, WebP o GIF.`,
+    }
+  }
+  if (typeof value.dataUrl !== 'string') {
+    return { ok: false, reason: 'falta el contenido de imagen (dataUrl).' }
+  }
+
+  const match = EVIDENCE_DATA_URL_REGEX.exec(value.dataUrl)
+  if (!match) {
+    return {
+      ok: false,
+      reason: 'el contenido base64 está vacío, mal formado o contiene caracteres inválidos.',
+    }
+  }
+
+  const dataUrlMime = match[1].toLowerCase()
+  const base64Payload = match[2]
+  if (!ALLOWED_BACKUP_EVIDENCE_MIME_TYPES.has(dataUrlMime) || dataUrlMime !== declaredMime) {
+    return {
+      ok: false,
+      reason: `el tipo MIME del dataUrl ("${dataUrlMime}") no coincide con el declarado ("${declaredMime}").`,
+    }
+  }
+  if (base64Payload.length < 16 || base64Payload.length % 4 !== 0) {
+    return {
+      ok: false,
+      reason: 'el payload base64 es demasiado corto o tiene relleno inválido.',
+    }
+  }
+
+  // Comprobar tamaño real decodificado ANTES de decodificar grandes payloads
+  const padding = base64Payload.endsWith('==') ? 2 : base64Payload.endsWith('=') ? 1 : 0
+  const expectedDecodedBytes = (base64Payload.length * 3) / 4 - padding
+  if (expectedDecodedBytes <= 0) {
+    return { ok: false, reason: 'la imagen está vacía (0 bytes reales).' }
+  }
+  if (expectedDecodedBytes > MAX_BACKUP_EVIDENCE_IMAGE_BYTES) {
+    return {
+      ok: false,
+      reason: `el tamaño real decodificado (${Math.round(expectedDecodedBytes / 1024)} KB) supera el límite máximo de 450 KB.`,
+    }
+  }
+
+  const bytes = decodeBase64ToBytes(base64Payload)
+  if (!bytes || bytes.length === 0) {
+    return { ok: false, reason: 'no se pudo decodificar el contenido base64 de la imagen.' }
+  }
+  if (bytes.length > MAX_BACKUP_EVIDENCE_IMAGE_BYTES) {
+    return {
+      ok: false,
+      reason: `el tamaño decodificado (${Math.round(bytes.length / 1024)} KB) supera el límite de 450 KB.`,
+    }
+  }
+  if (!hasValidImageMagicHeader(dataUrlMime, bytes)) {
+    return {
+      ok: false,
+      reason: `la imagen está corrupta o su cabecera binaria no corresponde a ${dataUrlMime}.`,
+    }
+  }
+
+  return { ok: true, decodedBytes: bytes.length }
+}
+
+export function isValidEvidenceBackupBlob(value: unknown): value is ProjectEvidenceBackupBlob {
+  return validateEvidenceBackupBlob(value).ok
 }
 
 export function getModuleLabel(moduleId: BackupModuleId): string {

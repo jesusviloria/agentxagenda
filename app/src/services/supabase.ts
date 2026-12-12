@@ -1,5 +1,10 @@
 import { createClient } from '@supabase/supabase-js'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import {
+  createSessionLifecycleController,
+  type SessionEnsureResult,
+  type SessionLifecycleController,
+} from './sessionLifecycle'
 
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? ''
 const supabaseAnonKey =
@@ -18,15 +23,33 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null
 
+export const sessionLifecycle: SessionLifecycleController | null = supabase
+  ? createSessionLifecycleController(supabase.auth)
+  : null
+
 /**
- * Obtiene el access token vigente directamente desde la sesión administrada por el SDK
- * (nunca se copia ni guarda manualmente en claves de localStorage de la app).
+ * Verifica y, si el token está vencido o por vencer, renueva la sesión mediante un único
+ * proceso en vuelo (single-flight) reutilizado por la PWA y la sincronización.
+ */
+export async function ensureValidSupabaseSession(reason?: string): Promise<SessionEnsureResult> {
+  if (!sessionLifecycle) {
+    return {
+      status: 'no_session',
+      session: null,
+      accessToken: undefined,
+    }
+  }
+  return sessionLifecycle.ensureValidSession(reason)
+}
+
+/**
+ * Obtiene un access token vigente (renovándolo de forma segura si está expirado o por expirar).
+ * Nunca devuelve un token vencido ni guarda tokens en claves propias de localStorage.
  */
 export async function getCurrentAccessToken(): Promise<string | undefined> {
-  if (!supabase) return undefined
+  if (!sessionLifecycle) return undefined
   try {
-    const { data } = await supabase.auth.getSession()
-    return data.session?.access_token
+    return await sessionLifecycle.getValidAccessToken('getCurrentAccessToken')
   } catch {
     return undefined
   }

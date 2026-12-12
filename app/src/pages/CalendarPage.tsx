@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { EventTimeline } from '../components/calendar/EventTimeline'
 import { FloatingEventComposer } from '../components/calendar/FloatingEventComposer'
@@ -18,13 +18,14 @@ import type {
   TaskItem,
 } from '../types/agenda'
 import {
+  attachCalendarPinchZoom,
   clampHourHeight,
-  clampNumber,
-  computePinchHourHeight,
+  computeAnchoredScrollTop,
+  computeFocalAnchorMinutes,
   DEFAULT_HOUR_HEIGHT,
+  getCalendarHourGridElement,
   MAX_HOUR_HEIGHT,
   MIN_HOUR_HEIGHT,
-  PINCH_MIN_INITIAL_DIST_PX,
   ZOOM_STEP,
 } from '../utils/calendarGestures'
 import type {
@@ -78,12 +79,6 @@ const VIEW_MODES: Array<{ value: CalendarViewMode; label: string }> = [
   { value: 'year', label: 'Año' },
 ]
 
-function getTouchDistance(touches: TouchList): number {
-  const dx = touches[0].clientX - touches[1].clientX
-  const dy = touches[0].clientY - touches[1].clientY
-  return Math.hypot(dx, dy)
-}
-
 export function CalendarPage({
   events,
   tasks,
@@ -123,6 +118,18 @@ export function CalendarPage({
   }, [hourHeight])
 
   const timelineWrapperRef = useRef<HTMLDivElement | null>(null)
+  const [timelineWrapperEl, setTimelineWrapperEl] = useState<HTMLDivElement | null>(null)
+  const handleTimelineWrapperRef = useCallback((node: HTMLDivElement | null) => {
+    timelineWrapperRef.current = node
+    setTimelineWrapperEl(node)
+  }, [])
+
+  const pendingAnchorScrollRef = useRef<{
+    anchorMinutes: number
+    anchorViewportY: number
+    hourGridTopDoc: number
+  } | null>(null)
+
   const gestureModeRef = useRef<CalendarGestureMode>('idle')
   const cancelSubGesturesRef = useRef<(() => void) | null>(null)
 
@@ -227,7 +234,7 @@ export function CalendarPage({
       nextHeightRaw: number,
       anchorMinutes?: number,
       anchorViewportY?: number,
-      anchorWrapperTopDoc?: number,
+      anchorHourGridTopDoc?: number,
       persist: boolean = false,
     ) => {
       const nextHeight = clampHourHeight(nextHeightRaw)
@@ -237,36 +244,59 @@ export function CalendarPage({
       }
 
       const wrapper = timelineWrapperRef.current
-      const wrapperTopDoc =
-        anchorWrapperTopDoc ??
-        (wrapper ? wrapper.getBoundingClientRect().top + window.scrollY : undefined)
+      const hourGridEl = wrapper ? getCalendarHourGridElement(wrapper) : null
+      const hourGridTopDoc =
+        anchorHourGridTopDoc ??
+        (hourGridEl ? hourGridEl.getBoundingClientRect().top + window.scrollY : undefined)
+
+      if (
+        hourGridTopDoc !== undefined &&
+        anchorMinutes !== undefined &&
+        anchorViewportY !== undefined
+      ) {
+        pendingAnchorScrollRef.current = {
+          anchorMinutes,
+          anchorViewportY,
+          hourGridTopDoc,
+        }
+      } else {
+        pendingAnchorScrollRef.current = null
+      }
 
       hourHeightRef.current = nextHeight
       setHourHeight(nextHeight)
       if (persist) agendaStorage.saveCalendarZoom(nextHeight)
-
-      if (
-        wrapperTopDoc !== undefined &&
-        anchorMinutes !== undefined &&
-        anchorViewportY !== undefined
-      ) {
-        const newAnchorOffset = (anchorMinutes / 60) * nextHeight
-        const desiredScrollY = Math.max(0, wrapperTopDoc + newAnchorOffset - anchorViewportY)
-        window.scrollTo({ top: desiredScrollY, behavior: 'auto' })
-      }
     },
     [],
   )
 
+  // Aplicar el ajuste de scroll focal exactamente tras el commit del nuevo hourHeight en el DOM
+  useLayoutEffect(() => {
+    const pending = pendingAnchorScrollRef.current
+    if (!pending) return
+    pendingAnchorScrollRef.current = null
+    const desiredScrollY = computeAnchoredScrollTop(
+      pending.hourGridTopDoc,
+      pending.anchorMinutes,
+      hourHeight,
+      pending.anchorViewportY,
+    )
+    window.scrollTo({ top: desiredScrollY, behavior: 'auto' })
+  }, [hourHeight])
+
   const updateZoom = (nextHeight: number) => {
     const wrapper = timelineWrapperRef.current
     if (wrapper) {
+      const hourGridEl = getCalendarHourGridElement(wrapper)
       const viewportMid = window.innerHeight * 0.45
-      const rect = wrapper.getBoundingClientRect()
-      const wrapperTopDoc = rect.top + window.scrollY
-      const offsetInTimeline = Math.max(0, viewportMid - rect.top)
-      const anchorMinutes = (offsetInTimeline / hourHeightRef.current) * 60
-      applyZoomAnchored(nextHeight, anchorMinutes, viewportMid, wrapperTopDoc, true)
+      const rect = hourGridEl.getBoundingClientRect()
+      const hourGridTopDoc = rect.top + window.scrollY
+      const anchorMinutes = computeFocalAnchorMinutes(
+        viewportMid,
+        rect.top,
+        hourHeightRef.current,
+      )
+      applyZoomAnchored(nextHeight, anchorMinutes, viewportMid, hourGridTopDoc, true)
     } else {
       applyZoomAnchored(nextHeight, undefined, undefined, undefined, true)
     }
@@ -274,11 +304,10 @@ export function CalendarPage({
 
   // Auto-desplazamiento en el ÚNICO scroll principal al cambiar vista horaria o fecha
   useEffect(() => {
-    if (!isTimelineView) return
-    const wrapper = timelineWrapperRef.current
-    if (!wrapper) return
+    if (!isTimelineView || !timelineWrapperEl) return
 
     const timer = window.setTimeout(() => {
+      const hourGridEl = getCalendarHourGridElement(timelineWrapperEl)
       const targetHour =
         selectedDate === now.dateKey
           ? Math.max(0, now.hours - 1)
@@ -290,224 +319,42 @@ export function CalendarPage({
               return 7
             })()
 
-      const wrapperTopDoc = wrapper.getBoundingClientRect().top + window.scrollY
-      const targetScrollY = Math.max(0, wrapperTopDoc + targetHour * hourHeightRef.current - 90)
+      const hourGridTopDoc = hourGridEl.getBoundingClientRect().top + window.scrollY
+      const targetScrollY = Math.max(0, hourGridTopDoc + targetHour * hourHeightRef.current - 90)
       window.scrollTo({ top: targetScrollY, behavior: 'auto' })
     }, 30)
 
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewMode, selectedDate])
+  }, [viewMode, selectedDate, timelineWrapperEl])
 
   // ============================================================================
-  // FASE 1: Máquina de estados unificada para Pinch-to-Zoom estable
-  // - Fuente única de cálculo táctil: distancia entre 2 dedos en touchmove (con deadzone y RAF)
-  // - gesturestart/change/end en Safari SOLO previenen el zoom nativo de página (CERO cálculo duplicado)
-  // - Al iniciar pinch, cancela inmediatamente cualquier selección o arrastre de evento en curso
-  // - En escritorio: trackpad pinch (ctrlKey/metaKey + wheel) con delta acotado y anclaje focal
+  // Máquina de estados unificada para Pinch-to-Zoom estable en Día, 3 días y Semana:
+  // - Asociada siempre al nodo DOM realmente montado (`timelineWrapperEl`) y al `viewMode` activo.
+  // - Limpieza completa de listeners y estados al cambiar de vista o desmontar.
+  // - Punto focal exacto calculado sobre `[data-cal-hour-grid="true"]` (descontando encabezados sticky).
+  // - Soporta inicio con dedos muy cercanos y entrada desde scroll vertical en curso.
   // ============================================================================
   useEffect(() => {
-    if (!isTimelineView) return
-    const wrapper = timelineWrapperRef.current
-    if (!wrapper) return
+    if (!isTimelineView || !timelineWrapperEl) return
 
-    let activePinch: {
-      initialDist: number
-      initialHeight: number
-      anchorMinutes: number
-      anchorViewportY: number
-      wrapperTopDoc: number
-      engaged: boolean
-    } | null = null
-
-    let rafId: number | null = null
-    let pendingPinchUpdate: {
-      nextHeight: number
-      anchorMinutes: number
-      anchorViewportY: number
-      wrapperTopDoc: number
-    } | null = null
-
-    let wheelSaveTimer: number | null = null
-
-    const flushRafUpdate = () => {
-      rafId = null
-      if (!pendingPinchUpdate) return
-      const payload = pendingPinchUpdate
-      pendingPinchUpdate = null
-      applyZoomAnchored(
-        payload.nextHeight,
-        payload.anchorMinutes,
-        payload.anchorViewportY,
-        payload.wrapperTopDoc,
-        false,
-      )
-    }
-
-    const scheduleZoomUpdate = (
-      nextHeight: number,
-      anchorMinutes: number,
-      anchorViewportY: number,
-      wrapperTopDoc: number,
-    ) => {
-      pendingPinchUpdate = { nextHeight, anchorMinutes, anchorViewportY, wrapperTopDoc }
-      if (rafId === null) {
-        rafId = window.requestAnimationFrame(flushRafUpdate)
-      }
-    }
-
-    const endTouchPinch = () => {
-      if (!activePinch) return
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId)
-        flushRafUpdate()
-      }
-      agendaStorage.saveCalendarZoom(hourHeightRef.current)
-      activePinch = null
-      if (gestureModeRef.current === 'pinching') {
-        gestureModeRef.current = 'idle'
-      }
-    }
-
-    const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 2) {
-        if (activePinch && event.touches.length < 2) {
-          endTouchPinch()
-        }
-        return
-      }
-
-      if (event.cancelable) event.preventDefault()
-
-      // Cancelar cualquier long-press, selección o arrastre activo antes de iniciar pinch
-      gestureModeRef.current = 'pinching'
-      cancelSubGesturesRef.current?.()
-
-      const dist = getTouchDistance(event.touches)
-      if (dist < PINCH_MIN_INITIAL_DIST_PX) return
-
-      const centerY = (event.touches[0].clientY + event.touches[1].clientY) / 2
-      const rect = wrapper.getBoundingClientRect()
-      const wrapperTopDoc = rect.top + window.scrollY
-      const offsetInTimeline = Math.max(0, centerY - rect.top)
-      const anchorMinutes = (offsetInTimeline / hourHeightRef.current) * 60
-
-      activePinch = {
-        initialDist: dist,
-        initialHeight: hourHeightRef.current,
-        anchorMinutes,
-        anchorViewportY: centerY,
-        wrapperTopDoc,
-        engaged: false,
-      }
-    }
-
-    const onTouchMove = (event: TouchEvent) => {
-      if (event.touches.length !== 2) return
-      if (event.cancelable) event.preventDefault()
-
-      // Si el 2º dedo entró ligeramente después sin superar PINCH_MIN_INITIAL_DIST_PX en touchstart, inicializar aquí
-      if (!activePinch) {
-        const dist = getTouchDistance(event.touches)
-        if (dist < PINCH_MIN_INITIAL_DIST_PX) return
-        gestureModeRef.current = 'pinching'
+    return attachCalendarPinchZoom(timelineWrapperEl, {
+      getHourHeight: () => hourHeightRef.current,
+      getGestureMode: () => gestureModeRef.current,
+      setGestureMode: (mode) => {
+        gestureModeRef.current = mode
+      },
+      onCancelSubGestures: () => {
         cancelSubGesturesRef.current?.()
-        const centerY = (event.touches[0].clientY + event.touches[1].clientY) / 2
-        const rect = wrapper.getBoundingClientRect()
-        const wrapperTopDoc = rect.top + window.scrollY
-        const offsetInTimeline = Math.max(0, centerY - rect.top)
-        activePinch = {
-          initialDist: dist,
-          initialHeight: hourHeightRef.current,
-          anchorMinutes: (offsetInTimeline / hourHeightRef.current) * 60,
-          anchorViewportY: centerY,
-          wrapperTopDoc,
-          engaged: false,
-        }
-        return
-      }
-
-      const dist = getTouchDistance(event.touches)
-      const { nextHeight, engaged } = computePinchHourHeight(
-        activePinch.initialHeight,
-        activePinch.initialDist,
-        dist,
-        activePinch.engaged,
-      )
-      activePinch.engaged = engaged
-      if (!engaged) return
-
-      const currentCenterY = (event.touches[0].clientY + event.touches[1].clientY) / 2
-      scheduleZoomUpdate(
-        nextHeight,
-        activePinch.anchorMinutes,
-        currentCenterY,
-        activePinch.wrapperTopDoc,
-      )
-    }
-
-    const onTouchEnd = (event: TouchEvent) => {
-      if (event.touches.length < 2) {
-        endTouchPinch()
-      }
-    }
-
-    // En iOS Safari, los eventos gesture* SOLO bloquean el zoom nativo de página dentro del calendario;
-    // NUNCA recalculan escala para evitar conflictos con touchmove.
-    const preventNativeSafariGesture = (event: Event) => {
-      if (event.cancelable) event.preventDefault()
-    }
-
-    const onWheel = (event: WheelEvent) => {
-      // Pinch de trackpad en macOS/Windows llega como wheel con ctrlKey o metaKey
-      if (!event.ctrlKey && !event.metaKey) return
-      if (event.cancelable) event.preventDefault()
-
-      // Acotar deltaY para evitar saltos bruscos con ruedas rápidas
-      const clampedDelta = clampNumber(event.deltaY, -60, 60)
-      const factor = Math.exp(-clampedDelta * 0.0065)
-      const rect = wrapper.getBoundingClientRect()
-      const wrapperTopDoc = rect.top + window.scrollY
-      const offsetInTimeline = Math.max(0, event.clientY - rect.top)
-      const anchorMinutes = (offsetInTimeline / hourHeightRef.current) * 60
-
-      scheduleZoomUpdate(
-        hourHeightRef.current * factor,
-        anchorMinutes,
-        event.clientY,
-        wrapperTopDoc,
-      )
-
-      if (wheelSaveTimer !== null) window.clearTimeout(wheelSaveTimer)
-      wheelSaveTimer = window.setTimeout(() => {
-        agendaStorage.saveCalendarZoom(hourHeightRef.current)
-        wheelSaveTimer = null
-      }, 220)
-    }
-
-    wrapper.addEventListener('touchstart', onTouchStart, { passive: false })
-    wrapper.addEventListener('touchmove', onTouchMove, { passive: false })
-    wrapper.addEventListener('touchend', onTouchEnd)
-    wrapper.addEventListener('touchcancel', onTouchEnd)
-    wrapper.addEventListener('gesturestart', preventNativeSafariGesture, { passive: false })
-    wrapper.addEventListener('gesturechange', preventNativeSafariGesture, { passive: false })
-    wrapper.addEventListener('gestureend', preventNativeSafariGesture, { passive: false })
-    wrapper.addEventListener('wheel', onWheel, { passive: false })
-
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId)
-      if (wheelSaveTimer !== null) window.clearTimeout(wheelSaveTimer)
-      wrapper.removeEventListener('touchstart', onTouchStart)
-      wrapper.removeEventListener('touchmove', onTouchMove)
-      wrapper.removeEventListener('touchend', onTouchEnd)
-      wrapper.removeEventListener('touchcancel', onTouchEnd)
-      wrapper.removeEventListener('gesturestart', preventNativeSafariGesture)
-      wrapper.removeEventListener('gesturechange', preventNativeSafariGesture)
-      wrapper.removeEventListener('gestureend', preventNativeSafariGesture)
-      wrapper.removeEventListener('wheel', onWheel)
-      gestureModeRef.current = 'idle'
-    }
-  }, [isTimelineView, applyZoomAnchored])
+      },
+      onApplyZoom: ({ nextHeight, anchorMinutes, anchorViewportY, hourGridTopDoc }) => {
+        applyZoomAnchored(nextHeight, anchorMinutes, anchorViewportY, hourGridTopDoc, false)
+      },
+      onPersistZoom: (height) => {
+        agendaStorage.saveCalendarZoom(height)
+      },
+    })
+  }, [isTimelineView, timelineWrapperEl, viewMode, applyZoomAnchored])
 
   const handleNavigateStep = (direction: -1 | 1, large: boolean = false) => {
     onSelectEvent(null)
@@ -542,6 +389,9 @@ export function CalendarPage({
   }
 
   const handleSwitchView = (nextMode: CalendarViewMode) => {
+    cancelSubGesturesRef.current?.()
+    pendingAnchorScrollRef.current = null
+    gestureModeRef.current = 'idle'
     onSelectEvent(null)
     setProvisionalSelection(null)
     setIsComposerOpen(false)
@@ -794,60 +644,65 @@ export function CalendarPage({
           </div>
         )}
 
-        {viewMode === 'day' && (
-          <div className="cal-timeline-flow" ref={timelineWrapperRef}>
-            <EventTimeline
-              events={dayEvents}
-              timedTasks={dayTimedTasks}
-              calendarColorMap={calendarColorMap}
-              baseDate={selectedDate}
-              windowStartMinutes={0}
-              windowEndMinutes={1440}
-              hourHeight={hourHeight}
-              now={now}
-              showNowLine={isViewingToday}
-              selectedEventId={selectedEventId}
-              provisionalSelection={provisionalSelection}
-              gestureModeRef={gestureModeRef}
-              registerCancelSubGestures={registerCancelSubGestures}
-              onSelectEvent={onSelectEvent}
-              onSelectionChange={setProvisionalSelection}
-              onSelectionComplete={handleSelectionComplete}
-              onOpenEventDetail={onOpenEventDetail}
-              onUpdateEvent={onUpdateEvent}
-              onOpenTask={onOpenTaskDetail}
-              onToggleTask={onToggleTask}
-            />
-          </div>
-        )}
-
-        {(viewMode === '3days' || viewMode === 'week') && (
-          <div className="cal-timeline-flow" ref={timelineWrapperRef}>
-            <MultiDayTimeline
-              days={viewMode === '3days' ? threeDays : weekDays}
-              events={visibleEvents}
-              tasks={visibleTasksInRange}
-              calendarColorMap={calendarColorMap}
-              hourHeight={hourHeight}
-              now={now}
-              selectedDate={selectedDate}
-              selectedEventId={selectedEventId}
-              provisionalSelection={provisionalSelection}
-              gestureModeRef={gestureModeRef}
-              registerCancelSubGestures={registerCancelSubGestures}
-              onSelectDate={(dateKey) => {
-                onSelectEvent(null)
-                onSelectDate(dateKey)
-                setViewMode('day')
-              }}
-              onSelectEvent={onSelectEvent}
-              onSelectionChange={setProvisionalSelection}
-              onSelectionComplete={handleSelectionComplete}
-              onOpenEventDetail={onOpenEventDetail}
-              onUpdateEvent={onUpdateEvent}
-              onOpenTask={onOpenTaskDetail}
-              onToggleTask={onToggleTask}
-            />
+        {isTimelineView && (
+          <div
+            className="cal-timeline-flow"
+            data-cal-view={viewMode}
+            ref={handleTimelineWrapperRef}
+          >
+            {viewMode === 'day' ? (
+              <EventTimeline
+                events={dayEvents}
+                timedTasks={dayTimedTasks}
+                calendarColorMap={calendarColorMap}
+                baseDate={selectedDate}
+                windowStartMinutes={0}
+                windowEndMinutes={1440}
+                hourHeight={hourHeight}
+                now={now}
+                showNowLine={isViewingToday}
+                selectedEventId={selectedEventId}
+                provisionalSelection={provisionalSelection}
+                gestureModeRef={gestureModeRef}
+                registerCancelSubGestures={registerCancelSubGestures}
+                onSelectEvent={onSelectEvent}
+                onSelectionChange={setProvisionalSelection}
+                onSelectionComplete={handleSelectionComplete}
+                onOpenEventDetail={onOpenEventDetail}
+                onUpdateEvent={onUpdateEvent}
+                onOpenTask={onOpenTaskDetail}
+                onToggleTask={onToggleTask}
+              />
+            ) : (
+              <MultiDayTimeline
+                days={viewMode === '3days' ? threeDays : weekDays}
+                events={visibleEvents}
+                tasks={visibleTasksInRange}
+                calendarColorMap={calendarColorMap}
+                hourHeight={hourHeight}
+                now={now}
+                selectedDate={selectedDate}
+                selectedEventId={selectedEventId}
+                provisionalSelection={provisionalSelection}
+                gestureModeRef={gestureModeRef}
+                registerCancelSubGestures={registerCancelSubGestures}
+                onSelectDate={(dateKey) => {
+                  cancelSubGesturesRef.current?.()
+                  pendingAnchorScrollRef.current = null
+                  gestureModeRef.current = 'idle'
+                  onSelectEvent(null)
+                  onSelectDate(dateKey)
+                  setViewMode('day')
+                }}
+                onSelectEvent={onSelectEvent}
+                onSelectionChange={setProvisionalSelection}
+                onSelectionComplete={handleSelectionComplete}
+                onOpenEventDetail={onOpenEventDetail}
+                onUpdateEvent={onUpdateEvent}
+                onOpenTask={onOpenTaskDetail}
+                onToggleTask={onToggleTask}
+              />
+            )}
           </div>
         )}
 

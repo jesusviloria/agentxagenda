@@ -1,10 +1,16 @@
 import { useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
+  calculateGmfForOperation,
   CREATABLE_ACCOUNT_TYPES,
+  DEFAULT_GMF_RATE,
   FINANCE_ACCOUNT_TYPE_LABELS,
+  FINANCE_GMF_STATUS_LABELS,
+  FINANCE_GMF_STATUS_OPTIONS,
+  formatGmfRateLabel,
   isCreditAccountType,
   isLiquidAccountType,
+  normalizeGmfConfig,
 } from '../../services/repositories/financeAccountsRepository'
 import {
   EXPENSE_CATEGORIES,
@@ -18,17 +24,57 @@ import {
   type RecordTitheSettlementInput,
   type RecordTransferInput,
 } from '../../services/repositories/financeMovementsRepository'
-import { calculateTitheBreakdown } from '../../services/repositories/titheRepository'
+import {
+  calculateTitheBreakdown,
+  type CreateOpeningTitheInput,
+  type UpdateOpeningTithePatch,
+} from '../../services/repositories/titheRepository'
 import type {
   FinanceAccount,
   FinanceAccountInput,
   FinanceAccountSnapshot,
   FinanceAccountType,
+  FinanceGmfConfig,
+  FinanceGmfPreview,
+  FinanceGmfStatus,
   FinanceMovementItem,
   ProjectItem,
+  TitheObligationProgress,
   TitheSummary,
 } from '../../types/agenda'
 import { formatShortDueDate } from '../../utils/dateTime'
+
+function GmfPreviewBlock({ preview }: { preview: FinanceGmfPreview }) {
+  return (
+    <>
+      <div className="fin-preview-row">
+        <span>Estado GMF ({preview.accountName})</span>
+        <strong>{FINANCE_GMF_STATUS_LABELS[preview.gmfStatus]}</strong>
+      </div>
+      <div className="fin-preview-row">
+        <span>Valor de la operación</span>
+        <strong>{formatCurrencyCOP(preview.baseAmount)}</strong>
+      </div>
+      {preview.applies ? (
+        <>
+          <div className="fin-preview-row">
+            <span>GMF ({formatGmfRateLabel(preview.rate)})</span>
+            <strong className="fin-val-expense">+{formatCurrencyCOP(preview.gmfAmount)}</strong>
+          </div>
+          <div className="fin-preview-row">
+            <span>Total debitado de {preview.accountName}</span>
+            <strong className="fin-val-expense">{formatCurrencyCOP(preview.totalDebited)}</strong>
+          </div>
+        </>
+      ) : (
+        <div className="fin-preview-row">
+          <span>GMF aplicado</span>
+          <strong>$0 (no aplica según configuración)</strong>
+        </div>
+      )}
+    </>
+  )
+}
 
 function parseInputAmount(raw: string): number {
   const cleaned = raw.replace(/[^\d]/g, '')
@@ -301,7 +347,11 @@ export function ExpenseModalForm({
 
   const selectedAccount = liquidAccounts.find((a) => a.id === accountId) ?? null
   const amount = parseInputAmount(amountRaw)
-  const afterBalance = selectedAccount ? selectedAccount.currentBalance - amount : 0
+  const gmfPreview = selectedAccount
+    ? calculateGmfForOperation(selectedAccount, 'expense', amount)
+    : null
+  const totalDebited = gmfPreview ? gmfPreview.totalDebited : amount
+  const afterBalance = selectedAccount ? selectedAccount.currentBalance - totalDebited : 0
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -389,11 +439,14 @@ export function ExpenseModalForm({
           </div>
         </div>
 
-        {selectedAccount && amount > 0 && (
+        {selectedAccount && amount > 0 && gmfPreview && (
           <div className="fin-preview-box" role="status">
-            <div className="fin-preview-title">Impacto del movimiento</div>
+            <div className="fin-preview-title">
+              {gmfPreview.applies ? 'Impacto del movimiento con GMF' : 'Impacto del movimiento'}
+            </div>
+            <GmfPreviewBlock preview={gmfPreview} />
             <div className="fin-preview-row">
-              <span>{selectedAccount.name}</span>
+              <span>Saldo {selectedAccount.name}</span>
               <strong className={afterBalance < 0 ? 'fin-val-expense' : undefined}>
                 {formatCurrencyCOP(selectedAccount.currentBalance)} →{' '}
                 {formatCurrencyCOP(afterBalance)}
@@ -496,6 +549,8 @@ export function TransferModalForm({
   const source = liquidAccounts.find((a) => a.id === sourceAccountId) ?? null
   const dest = liquidAccounts.find((a) => a.id === destinationAccountId) ?? null
   const amount = parseInputAmount(amountRaw)
+  const gmfPreview = source ? calculateGmfForOperation(source, 'transfer', amount) : null
+  const totalDebited = gmfPreview ? gmfPreview.totalDebited : amount
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -590,18 +645,21 @@ export function TransferModalForm({
           </div>
         </div>
 
-        {source && dest && source.id !== dest.id && amount > 0 && (
+        {source && dest && source.id !== dest.id && amount > 0 && gmfPreview && (
           <div className="fin-preview-box" role="status">
-            <div className="fin-preview-title">Saldos antes y después</div>
+            <div className="fin-preview-title">
+              {gmfPreview.applies ? 'Saldos antes y después (incluye GMF)' : 'Saldos antes y después'}
+            </div>
+            <GmfPreviewBlock preview={gmfPreview} />
             <div className="fin-preview-row">
               <span>{source.name} (sale)</span>
               <strong
                 className={
-                  source.currentBalance - amount < 0 ? 'fin-val-expense' : undefined
+                  source.currentBalance - totalDebited < 0 ? 'fin-val-expense' : undefined
                 }
               >
                 {formatCurrencyCOP(source.currentBalance)} →{' '}
-                {formatCurrencyCOP(source.currentBalance - amount)}
+                {formatCurrencyCOP(source.currentBalance - totalDebited)}
               </strong>
             </div>
             <div className="fin-preview-row">
@@ -655,20 +713,35 @@ export function TitheSettlementModalForm({
   liquidAccounts,
   titheSummary,
   defaultDate,
+  defaultObligationId,
   onClose,
   onSubmit,
 }: {
   liquidAccounts: FinanceAccountSnapshot[]
   titheSummary: TitheSummary
   defaultDate: string
+  defaultObligationId?: string
   onClose: () => void
   onSubmit: (input: RecordTitheSettlementInput) => void
 }) {
+  const pendingObligations = titheSummary.obligationProgress.filter(
+    (p) => p.obligation.status === 'active' && p.pendingAmount > 0,
+  )
+  const initialOblId =
+    defaultObligationId && pendingObligations.some((p) => p.obligation.id === defaultObligationId)
+      ? defaultObligationId
+      : ''
+  const initialTargetPending = initialOblId
+    ? (pendingObligations.find((p) => p.obligation.id === initialOblId)?.pendingAmount ??
+      titheSummary.pendingBalance)
+    : titheSummary.pendingBalance
+
   const bestDefault =
     liquidAccounts.find((a) => a.currentBalance > 0)?.id ?? liquidAccounts[0]?.id ?? ''
   const [sourceAccountId, setSourceAccountId] = useState(bestDefault)
+  const [targetObligationId, setTargetObligationId] = useState(initialOblId)
   const [amountRaw, setAmountRaw] = useState(
-    titheSummary.pendingBalance > 0 ? String(titheSummary.pendingBalance) : '',
+    initialTargetPending > 0 ? String(initialTargetPending) : '',
   )
   const [date, setDate] = useState(defaultDate)
   const [description, setDescription] = useState('')
@@ -676,8 +749,16 @@ export function TitheSettlementModalForm({
   const [error, setError] = useState('')
 
   const source = liquidAccounts.find((a) => a.id === sourceAccountId) ?? null
+  const selectedOblProgress = targetObligationId
+    ? (pendingObligations.find((p) => p.obligation.id === targetObligationId) ?? null)
+    : null
+  const maxAllowed = selectedOblProgress
+    ? selectedOblProgress.pendingAmount
+    : titheSummary.pendingBalance
   const amount = parseInputAmount(amountRaw)
-  const remainingAfter = titheSummary.pendingBalance - amount
+  const remainingAfter = maxAllowed - amount
+  const gmfPreview = source ? calculateGmfForOperation(source, 'tithe_settlement', amount) : null
+  const totalDebited = gmfPreview ? gmfPreview.totalDebited : amount
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -686,6 +767,7 @@ export function TitheSettlementModalForm({
         sourceAccountId,
         amount,
         date,
+        titheObligationId: targetObligationId || null,
         description: description.trim() || undefined,
         notes: notes.trim() || undefined,
       })
@@ -702,15 +784,47 @@ export function TitheSettlementModalForm({
 
         <div className="fin-preview-box">
           <div className="fin-preview-row">
-            <span>Diezmo pendiente por liquidar</span>
-            <strong className="fin-val-tithe">
-              {formatCurrencyCOP(titheSummary.pendingBalance)}
-            </strong>
+            <span>
+              {selectedOblProgress
+                ? `Pendiente en "${selectedOblProgress.obligation.description}"`
+                : 'Diezmo pendiente total por liquidar'}
+            </span>
+            <strong className="fin-val-tithe">{formatCurrencyCOP(maxAllowed)}</strong>
           </div>
           <p className="task-meta" style={{ margin: '4px 0 0' }}>
-            Se registra como liquidación de obligación, no como gasto ordinario ni ingreso nuevo.
+            Se registra como abono/liquidación de obligación, no como gasto ordinario ni ingreso nuevo.
           </p>
         </div>
+
+        {pendingObligations.length > 0 && (
+          <div className="field">
+            <label htmlFor="fin-tithe-target">Aplicar abono a</label>
+            <select
+              id="fin-tithe-target"
+              value={targetObligationId}
+              onChange={(e) => {
+                const nextId = e.target.value
+                setTargetObligationId(nextId)
+                const nextMax = nextId
+                  ? (pendingObligations.find((p) => p.obligation.id === nextId)?.pendingAmount ??
+                    titheSummary.pendingBalance)
+                  : titheSummary.pendingBalance
+                setAmountRaw(nextMax > 0 ? String(nextMax) : '')
+                setError('')
+              }}
+            >
+              <option value="">
+                Saldo pendiente general (FIFO, priorizando anteriores · {formatCurrencyCOP(titheSummary.pendingBalance)})
+              </option>
+              {pendingObligations.map((p) => (
+                <option key={p.obligation.id} value={p.obligation.id}>
+                  {p.origin === 'opening_balance' ? '[Anterior] ' : '[Ingreso] '}
+                  {p.obligation.description} (pend: {formatCurrencyCOP(p.pendingAmount)})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <div className="field">
           <label htmlFor="fin-tithe-src">Cuenta desde la que liquidas</label>
@@ -738,7 +852,7 @@ export function TitheSettlementModalForm({
               type="number"
               inputMode="numeric"
               min="1"
-              max={titheSummary.pendingBalance || undefined}
+              max={maxAllowed || undefined}
               step="1"
               value={amountRaw}
               onChange={(e) => {
@@ -761,47 +875,50 @@ export function TitheSettlementModalForm({
           </div>
         </div>
 
-        {titheSummary.pendingBalance > 0 && (
+        {maxAllowed > 0 && (
           <div className="fin-quick-amount-row">
             <button
               type="button"
               className="secondary tiny"
-              onClick={() => setAmountRaw(String(Math.round(titheSummary.pendingBalance / 2)))}
+              onClick={() => setAmountRaw(String(Math.round(maxAllowed / 2)))}
             >
-              50% ({formatCurrencyCOP(Math.round(titheSummary.pendingBalance / 2))})
+              50% ({formatCurrencyCOP(Math.round(maxAllowed / 2))})
             </button>
             <button
               type="button"
               className="secondary tiny"
-              onClick={() => setAmountRaw(String(titheSummary.pendingBalance))}
+              onClick={() => setAmountRaw(String(maxAllowed))}
             >
-              Liquidar total ({formatCurrencyCOP(titheSummary.pendingBalance)})
+              Liquidar total ({formatCurrencyCOP(maxAllowed)})
             </button>
           </div>
         )}
 
-        {source && amount > 0 && (
+        {source && amount > 0 && gmfPreview && (
           <div className="fin-preview-box" role="status">
-            <div className="fin-preview-title">Saldos antes y después</div>
+            <div className="fin-preview-title">
+              {gmfPreview.applies ? 'Saldos antes y después (incluye GMF)' : 'Saldos antes y después'}
+            </div>
+            <GmfPreviewBlock preview={gmfPreview} />
             <div className="fin-preview-row">
               <span>{source.name}</span>
               <strong
-                className={source.currentBalance - amount < 0 ? 'fin-val-expense' : undefined}
+                className={source.currentBalance - totalDebited < 0 ? 'fin-val-expense' : undefined}
               >
                 {formatCurrencyCOP(source.currentBalance)} →{' '}
-                {formatCurrencyCOP(source.currentBalance - amount)}
+                {formatCurrencyCOP(source.currentBalance - totalDebited)}
               </strong>
             </div>
             <div className="fin-preview-row">
-              <span>Diezmo pendiente</span>
+              <span>{selectedOblProgress ? 'Pendiente en esta obligación' : 'Diezmo pendiente total'}</span>
               <strong className={remainingAfter < 0 ? 'fin-val-expense' : 'fin-val-tithe'}>
-                {formatCurrencyCOP(titheSummary.pendingBalance)} →{' '}
+                {formatCurrencyCOP(maxAllowed)} →{' '}
                 {formatCurrencyCOP(Math.max(0, remainingAfter))}
               </strong>
             </div>
             {remainingAfter < 0 && (
               <p className="fin-preview-warn">
-                El importe supera el diezmo pendiente y será rechazado.
+                El importe supera el saldo pendiente y será rechazado.
               </p>
             )}
           </div>
@@ -1095,6 +1212,8 @@ export function CreditPaymentModalForm({
 
   const source = liquidAccounts.find((a) => a.id === sourceAccountId) ?? null
   const amount = parseInputAmount(amountRaw)
+  const gmfPreview = source ? calculateGmfForOperation(source, 'credit_payment', amount) : null
+  const totalDebited = gmfPreview ? gmfPreview.totalDebited : amount
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -1225,18 +1344,21 @@ export function CreditPaymentModalForm({
               </div>
             )}
 
-            {selectedCard && source && amount > 0 && (
+            {selectedCard && source && amount > 0 && gmfPreview && (
               <div className="fin-preview-box" role="status">
-                <div className="fin-preview-title">Saldos antes y después</div>
+                <div className="fin-preview-title">
+                  {gmfPreview.applies ? 'Saldos antes y después (incluye GMF)' : 'Saldos antes y después'}
+                </div>
+                <GmfPreviewBlock preview={gmfPreview} />
                 <div className="fin-preview-row">
                   <span>{source.name}</span>
                   <strong
                     className={
-                      source.currentBalance - amount < 0 ? 'fin-val-expense' : undefined
+                      source.currentBalance - totalDebited < 0 ? 'fin-val-expense' : undefined
                     }
                   >
                     {formatCurrencyCOP(source.currentBalance)} →{' '}
-                    {formatCurrencyCOP(source.currentBalance - amount)}
+                    {formatCurrencyCOP(source.currentBalance - totalDebited)}
                   </strong>
                 </div>
                 <div className="fin-preview-row">
@@ -1311,10 +1433,11 @@ export function AccountModalForm({
       Pick<
         FinanceAccount,
         'name' | 'institution' | 'creditLimit' | 'allowNegative' | 'allowOverdraft'
-      >
+      > & { gmfConfig?: Partial<FinanceGmfConfig> }
     >,
   ) => void
 }) {
+  const initialGmf = normalizeGmfConfig(editingAccount?.gmfConfig)
   const [name, setName] = useState(editingAccount?.name ?? '')
   const [type, setType] = useState<Exclude<FinanceAccountType, 'tithe'>>(
     editingAccount && editingAccount.type !== 'tithe' ? editingAccount.type : 'bank',
@@ -1328,9 +1451,29 @@ export function AccountModalForm({
   )
   const [allowNegative, setAllowNegative] = useState(Boolean(editingAccount?.allowNegative))
   const [allowOverdraft, setAllowOverdraft] = useState(Boolean(editingAccount?.allowOverdraft))
+  const [gmfStatus, setGmfStatus] = useState<FinanceGmfStatus>(initialGmf.status)
+  const [gmfPerThousandRaw, setGmfPerThousandRaw] = useState(
+    String(Math.round(initialGmf.rate * 1000 * 100) / 100),
+  )
+  const [gmfApplyTransfers, setGmfApplyTransfers] = useState(initialGmf.applyToTransfers)
+  const [gmfApplyTithe, setGmfApplyTithe] = useState(initialGmf.applyToTitheSettlements)
+  const [gmfApplyCreditPay, setGmfApplyCreditPay] = useState(initialGmf.applyToCreditPayments)
   const [error, setError] = useState('')
 
   const isCredit = type === 'credit'
+  const parsedPerThousand = Number(gmfPerThousandRaw.replace(',', '.'))
+  const effectiveGmfRate =
+    Number.isFinite(parsedPerThousand) && parsedPerThousand >= 0
+      ? Math.min(0.1, parsedPerThousand / 1000)
+      : DEFAULT_GMF_RATE
+
+  const buildGmfPayload = (): FinanceGmfConfig => ({
+    status: gmfStatus,
+    rate: effectiveGmfRate,
+    applyToTransfers: gmfApplyTransfers,
+    applyToTitheSettlements: gmfApplyTithe,
+    applyToCreditPayments: gmfApplyCreditPay,
+  })
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -1342,6 +1485,7 @@ export function AccountModalForm({
           creditLimit: isCredit ? parseInputAmount(creditLimitRaw) : undefined,
           allowNegative: !isCredit ? allowNegative : undefined,
           allowOverdraft: isCredit ? allowOverdraft : undefined,
+          gmfConfig: !isCredit ? buildGmfPayload() : undefined,
         })
       } else {
         onCreate(
@@ -1354,6 +1498,7 @@ export function AccountModalForm({
             currency: 'COP',
             allowNegative: !isCredit ? allowNegative : false,
             allowOverdraft: isCredit ? allowOverdraft : false,
+            gmfConfig: !isCredit ? buildGmfPayload() : undefined,
           },
           defaultDate,
         )
@@ -1461,6 +1606,82 @@ export function AccountModalForm({
               El saldo inicial queda registrado en el historial, no cuenta como ingreso del período
               ni genera diezmo.
             </span>
+          </div>
+        )}
+
+        {!isCredit && (
+          <div className="fin-preview-box" style={{ marginTop: 4 }}>
+            <div className="fin-preview-title">Configuración GMF (4 × 1.000)</div>
+            <div className="field" style={{ marginBottom: 8 }}>
+              <label htmlFor="fin-acc-gmf-status">Tratamiento GMF de esta cuenta</label>
+              <select
+                id="fin-acc-gmf-status"
+                value={gmfStatus}
+                onChange={(e) => setGmfStatus(e.target.value as FinanceGmfStatus)}
+              >
+                {FINANCE_GMF_STATUS_OPTIONS.map((st) => (
+                  <option key={st} value={st}>
+                    {FINANCE_GMF_STATUS_LABELS[st]}
+                  </option>
+                ))}
+              </select>
+              <span className="task-meta">
+                Solo se calcula y descuenta GMF cuando seleccionas explícitamente «GMF activo».
+                Los cambios no modifican movimientos históricos.
+              </span>
+            </div>
+
+            {gmfStatus === 'active' && (
+              <>
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label htmlFor="fin-acc-gmf-rate">Tasa por cada 1.000 (referencia: 4)</label>
+                  <input
+                    id="fin-acc-gmf-rate"
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={gmfPerThousandRaw}
+                    onChange={(e) => setGmfPerThousandRaw(e.target.value)}
+                  />
+                  <span className="task-meta">
+                    Tasa efectiva: {formatGmfRateLabel(effectiveGmfRate)} (ej. $100.000 → GMF{' '}
+                    {formatCurrencyCOP(Math.round(100000 * effectiveGmfRate))}).
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <span className="task-meta" style={{ fontWeight: 600 }}>
+                    Operaciones gravadas en esta cuenta (gastos siempre incluidos cuando está activo):
+                  </span>
+                  <label className="fin-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={gmfApplyTransfers}
+                      onChange={(e) => setGmfApplyTransfers(e.target.checked)}
+                    />
+                    <span>Aplicar GMF en transferencias salientes entre cuentas</span>
+                  </label>
+                  <label className="fin-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={gmfApplyTithe}
+                      onChange={(e) => setGmfApplyTithe(e.target.checked)}
+                    />
+                    <span>Aplicar GMF en liquidaciones de diezmo salientes</span>
+                  </label>
+                  <label className="fin-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={gmfApplyCreditPay}
+                      onChange={(e) => setGmfApplyCreditPay(e.target.checked)}
+                    />
+                    <span>Aplicar GMF en pagos de tarjeta de crédito salientes</span>
+                  </label>
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1604,6 +1825,162 @@ export function OpeningBalanceModalForm({
 }
 
 /* ============================================================================
+   8B. Registrar / Editar Saldo Inicial de Diezmos Pendientes (Anterior a AGENTX)
+   ============================================================================ */
+export function OpeningTitheModalForm({
+  editingProgress,
+  defaultDate,
+  onClose,
+  onCreate,
+  onUpdate,
+}: {
+  editingProgress: TitheObligationProgress | null
+  defaultDate: string
+  onClose: () => void
+  onCreate: (input: CreateOpeningTitheInput) => void
+  onUpdate: (id: string, patch: UpdateOpeningTithePatch) => void
+}) {
+  const editing = editingProgress?.obligation ?? null
+  const hasSettlements = (editingProgress?.settledAmount ?? 0) > 0
+
+  const [amountRaw, setAmountRaw] = useState(editing ? String(editing.titheAmount) : '')
+  const [date, setDate] = useState(editing?.date ?? defaultDate)
+  const [periodLabel, setPeriodLabel] = useState(editing?.periodLabel ?? '')
+  const [description, setDescription] = useState(
+    editing?.description ?? 'Diezmos pendientes anteriores a AGENTX',
+  )
+  const [notes, setNotes] = useState(editing?.notes ?? '')
+  const [error, setError] = useState('')
+
+  const amount = parseInputAmount(amountRaw)
+
+  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    try {
+      if (editing) {
+        onUpdate(editing.id, {
+          amount: hasSettlements ? undefined : amount,
+          date,
+          periodLabel: periodLabel.trim() || undefined,
+          description,
+          notes: notes.trim() || undefined,
+        })
+      } else {
+        onCreate({
+          amount,
+          date,
+          periodLabel: periodLabel.trim() || undefined,
+          description,
+          notes: notes.trim() || undefined,
+        })
+      }
+      onClose()
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo guardar la obligación inicial de diezmo.',
+      )
+    }
+  }
+
+  return (
+    <form className="modal-form" onSubmit={handleSubmit}>
+      <div className="modal-form-body">
+        {error && <p className="form-error">{error}</p>}
+        <p className="mod-helper-text">
+          Reconoce una obligación de diezmo que ya estaba pendiente antes de usar AGENTX Agenda.{' '}
+          <strong>No crea un ingreso nuevo ni modifica el saldo de tus cuentas</strong>; el monto se
+          marca como dinero comprometido.
+        </p>
+
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="fin-open-tithe-amount">Monto pendiente original (COP)</label>
+            <input
+              id="fin-open-tithe-amount"
+              type="number"
+              inputMode="numeric"
+              min="1"
+              step="1"
+              value={amountRaw}
+              disabled={hasSettlements}
+              onChange={(e) => {
+                setAmountRaw(e.target.value)
+                setError('')
+              }}
+              placeholder="Ej. 500000"
+              required
+            />
+            {hasSettlements && (
+              <span className="task-meta">
+                Monto bloqueado porque esta obligación ya tiene abonos aplicados (
+                {formatCurrencyCOP(editingProgress?.settledAmount ?? 0)}).
+              </span>
+            )}
+          </div>
+          <div className="field">
+            <label htmlFor="fin-open-tithe-date">Fecha de reconocimiento</label>
+            <input
+              id="fin-open-tithe-date"
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
+            />
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="fin-open-tithe-desc">Descripción o concepto</label>
+          <input
+            id="fin-open-tithe-desc"
+            type="text"
+            value={description}
+            onChange={(e) => {
+              setDescription(e.target.value)
+              setError('')
+            }}
+            placeholder="Ej. Saldo acumulado diezmos 2025, Pendiente clientes anteriores…"
+            required
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="fin-open-tithe-period">Período correspondiente (opcional)</label>
+          <input
+            id="fin-open-tithe-period"
+            type="text"
+            value={periodLabel}
+            onChange={(e) => setPeriodLabel(e.target.value)}
+            placeholder="Ej. 2025, Ene–Nov 2026"
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="fin-open-tithe-notes">Notas (opcional)</label>
+          <textarea
+            id="fin-open-tithe-notes"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Detalle de cómo calculaste este saldo anterior…"
+          />
+        </div>
+      </div>
+
+      <div className="modal-actions">
+        <button type="button" className="secondary" onClick={onClose}>
+          Cancelar
+        </button>
+        <button type="submit" className="primary">
+          {editing ? 'Guardar cambios' : 'Registrar obligación inicial'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+/* ============================================================================
    9. Detalle de Movimiento y Reversión Explícita
    ============================================================================ */
 export function MovementDetailModalContent({
@@ -1638,6 +2015,7 @@ export function MovementDetailModalContent({
     movement.type === 'income' && movement.subjectToTithe
       ? calculateTitheBreakdown(movement.amount)
       : null
+  const movementGmf = movement.gmfAmount ?? 0
 
   const reversalPreview = useMemo(() => {
     const lines: Array<{ label: string; before: number; after: number }> = []
@@ -1656,15 +2034,15 @@ export function MovementDetailModalContent({
       }
     } else if (movement.type === 'expense' && sourceAcc) {
       lines.push({
-        label: sourceAcc.name,
+        label: movementGmf > 0 ? `${sourceAcc.name} (incl. GMF)` : sourceAcc.name,
         before: sourceAcc.currentBalance,
-        after: sourceAcc.currentBalance + movement.amount,
+        after: sourceAcc.currentBalance + movement.amount + movementGmf,
       })
     } else if (movement.type === 'transfer' && sourceAcc && destAcc) {
       lines.push({
-        label: sourceAcc.name,
+        label: movementGmf > 0 ? `${sourceAcc.name} (incl. GMF)` : sourceAcc.name,
         before: sourceAcc.currentBalance,
-        after: sourceAcc.currentBalance + movement.amount,
+        after: sourceAcc.currentBalance + movement.amount + movementGmf,
       })
       lines.push({
         label: destAcc.name,
@@ -1673,9 +2051,9 @@ export function MovementDetailModalContent({
       })
     } else if (movement.type === 'tithe_settlement' && sourceAcc) {
       lines.push({
-        label: sourceAcc.name,
+        label: movementGmf > 0 ? `${sourceAcc.name} (incl. GMF)` : sourceAcc.name,
         before: sourceAcc.currentBalance,
-        after: sourceAcc.currentBalance + movement.amount,
+        after: sourceAcc.currentBalance + movement.amount + movementGmf,
       })
       lines.push({
         label: 'Diezmo pendiente',
@@ -1690,9 +2068,9 @@ export function MovementDetailModalContent({
       })
     } else if (movement.type === 'credit_payment' && sourceAcc && cardAcc) {
       lines.push({
-        label: sourceAcc.name,
+        label: movementGmf > 0 ? `${sourceAcc.name} (incl. GMF)` : sourceAcc.name,
         before: sourceAcc.currentBalance,
-        after: sourceAcc.currentBalance + movement.amount,
+        after: sourceAcc.currentBalance + movement.amount + movementGmf,
       })
       lines.push({
         label: `Deuda ${cardAcc.name}`,
@@ -1715,7 +2093,7 @@ export function MovementDetailModalContent({
       }
     }
     return lines
-  }, [movement, sourceAcc, destAcc, cardAcc, titheInfo, tithePending])
+  }, [movement, movementGmf, sourceAcc, destAcc, cardAcc, titheInfo, tithePending])
 
   const handleConfirmReverse = () => {
     try {
@@ -1783,6 +2161,32 @@ export function MovementDetailModalContent({
             </div>
           )}
         </div>
+
+        {movementGmf > 0 && (
+          <div className="fin-preview-box">
+            <div className="fin-preview-title">GMF aplicado a esta operación</div>
+            <div className="fin-preview-row">
+              <span>Valor del movimiento</span>
+              <strong>{formatCurrencyCOP(movement.amount)}</strong>
+            </div>
+            <div className="fin-preview-row">
+              <span>
+                GMF ({formatGmfRateLabel(movement.gmfRateApplied ?? DEFAULT_GMF_RATE)})
+              </span>
+              <strong className="fin-val-expense">{formatCurrencyCOP(movementGmf)}</strong>
+            </div>
+            <div className="fin-preview-row">
+              <span>Total debitado de cuenta origen</span>
+              <strong>{formatCurrencyCOP(movement.amount + movementGmf)}</strong>
+            </div>
+            {movement.gmfStatusAtTime && (
+              <div className="fin-preview-row">
+                <span>Configuración al registrar</span>
+                <span>{FINANCE_GMF_STATUS_LABELS[movement.gmfStatusAtTime]}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {titheInfo && (
           <div className="fin-preview-box">

@@ -846,6 +846,7 @@ export function EventTimeline({
       <div
         ref={gridColRef}
         className="cal-grid-col"
+        data-cal-hour-grid="true"
         role="region"
         aria-label="Línea de tiempo de eventos y tareas. Mantén presionado un espacio vacío para crear un evento."
         onContextMenu={(e) => e.preventDefault()}

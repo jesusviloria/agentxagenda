@@ -27,6 +27,7 @@ import { TasksPage } from './pages/TasksPage'
 import { TodayPage } from './pages/TodayPage'
 import type { BackupModuleId } from './services/backup/backupSchema'
 import { syncReminderQueueWithBackend } from './services/notifications'
+import { projectLogRepository } from './services/repositories/projectLogRepository'
 import { agendaStorage } from './services/storage'
 import { getCurrentAccessToken } from './services/supabase'
 import type { ThemeMode } from './services/theme'
@@ -708,6 +709,7 @@ export function App() {
                   status: auth.status,
                   pendingEmail: auth.pendingEmail,
                   errorMessage: auth.errorMessage,
+                  sessionNotice: auth.sessionNotice,
                   onSignInWithPassword: auth.signInWithPassword,
                   onSendEmailAccess: auth.sendEmailAccess,
                   onVerifyOtpCode: auth.verifyOtpCode,
@@ -732,6 +734,9 @@ export function App() {
             {activePage === 'projects' && (
               <ProjectsPage
                 projects={workspace.projects}
+                projectLogs={workspace.projectLogs}
+                projectDevSessions={workspace.projectDevSessions}
+                projectHistory={workspace.projectHistory}
                 tasks={tasks}
                 now={now}
                 selectedProjectId={selectedProjectId}
@@ -739,6 +744,25 @@ export function App() {
                 onAddProject={workspace.addProject}
                 onUpdateProject={workspace.updateProject}
                 onDeleteProject={workspace.deleteProject}
+                onAddProjectLog={workspace.addProjectLog}
+                onUpdateProjectLog={workspace.updateProjectLog}
+                onDeleteProjectLog={workspace.deleteProjectLog}
+                onAddProjectLogAttachment={workspace.addProjectLogAttachment}
+                onRemoveProjectLogAttachment={workspace.removeProjectLogAttachment}
+                onConvertLogToTask={(entry) => {
+                  const liveTasks = agendaStorage.loadTasks()
+                  const { task } = projectLogRepository.convertEntryToTaskIdempotent({
+                    entry,
+                    existingTasks: liveTasks.length > 0 ? liveTasks : tasks,
+                    createTask: addTask,
+                    linkTask: workspace.linkTaskToProjectLog,
+                  })
+                  return task
+                }}
+                onRecordDevSession={workspace.recordProjectDevSession}
+                onMarkLogsReviewed={(projectId, ids) =>
+                  workspace.markProjectLogsReviewed(projectId, ids)
+                }
                 onCreateTaskForProject={(projectId) =>
                   openCreateTaskScreen('', 'media', 'projects', projectId)
                 }
@@ -789,6 +813,9 @@ export function App() {
                 onRecordCreditPurchase={workspace.recordCreditPurchase}
                 onRecordCreditPayment={workspace.recordCreditPayment}
                 onReverseMovement={workspace.reverseFinanceMovement}
+                onCreateOpeningTithe={workspace.createOpeningTitheObligation}
+                onUpdateOpeningTithe={workspace.updateOpeningTitheObligation}
+                onReverseOpeningTithe={workspace.reverseOpeningTitheObligation}
               />
             )}
 

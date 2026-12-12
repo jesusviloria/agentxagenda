@@ -60,6 +60,8 @@ export interface TaskItem {
   occurrenceDate?: string | null
   projectId?: string | null
   isNextAction?: boolean
+  /** Vínculo opcional al registro de Bitácora que originó esta tarea operativa */
+  projectLogEntryId?: string | null
   deletedAt?: string | null
 }
 
@@ -83,6 +85,7 @@ export interface TaskInput {
   recurrenceEndDate?: string | null
   projectId?: string | null
   isNextAction?: boolean
+  projectLogEntryId?: string | null
 }
 
 export interface TaskSyncQueueItem {
@@ -214,6 +217,150 @@ export interface ProjectInput {
 }
 
 // ============================================================================
+// Bitácora Inteligente por Proyecto (memoria de desarrollo + evidencias + IA)
+// ============================================================================
+
+export type ProjectLogCategory =
+  | 'idea'
+  | 'error'
+  | 'improvement'
+  | 'implementation'
+  | 'decision'
+  | 'research'
+
+export type ProjectLogStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'in_review'
+  | 'implemented'
+  | 'discarded'
+
+export type ProjectLogPriority = 'baja' | 'media' | 'alta' | 'critica'
+
+export type ProjectLogSyncStatus = 'pending' | 'synced' | 'error'
+
+export interface ProjectLogAttachmentMeta {
+  id: string
+  kind: 'image'
+  fileName: string
+  mimeType: string
+  sizeBytes: number
+  width?: number
+  height?: number
+  caption?: string
+  createdAt: string
+}
+
+export interface ProjectLogEntry {
+  id: string
+  projectId: string
+  title: string
+  description: string
+  category: ProjectLogCategory
+  status: ProjectLogStatus
+  priority: ProjectLogPriority
+  affectedSection?: string
+  tags: string[]
+  notes?: string
+  attachments: ProjectLogAttachmentMeta[]
+  /** ID de la tarea operativa vinculada si se usó "Convertir en tarea" */
+  linkedTaskId?: string | null
+  /** Fecha en que el usuario confirmó que quedó implementado */
+  implementedAt?: string | null
+  /** Fecha en que se archivó (oculta de vista activa sin eliminar) */
+  archivedAt?: string | null
+  /** Última vez que el registro fue incluido en una revisión/sesión */
+  lastReviewedAt?: string | null
+  /** Metadatos preparados para futura sincronización bidireccional */
+  idempotencyKey?: string | null
+  syncStatus?: ProjectLogSyncStatus
+  lastSyncedAt?: string | null
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface ProjectLogInput {
+  projectId: string
+  title: string
+  description?: string
+  category: ProjectLogCategory
+  status?: ProjectLogStatus
+  priority?: ProjectLogPriority
+  affectedSection?: string
+  tags?: string[]
+  notes?: string
+  attachments?: ProjectLogAttachmentMeta[]
+  linkedTaskId?: string | null
+  implementedAt?: string | null
+  archivedAt?: string | null
+  lastReviewedAt?: string | null
+  idempotencyKey?: string | null
+}
+
+export type ProjectDevSessionFormat = 'chatgpt' | 'antigravity'
+
+export type ProjectDevSessionScope =
+  | 'full_project'
+  | 'category'
+  | 'recent'
+  | 'next_session'
+
+export interface ProjectDevSessionRecord {
+  id: string
+  projectId: string
+  title: string
+  format: ProjectDevSessionFormat
+  scope: ProjectDevSessionScope
+  objective?: string
+  includedEntryIds: string[]
+  markedReviewed: boolean
+  idempotencyKey?: string | null
+  syncStatus?: ProjectLogSyncStatus
+  lastSyncedAt?: string | null
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export type ProjectHistoryEventType =
+  | 'entry_created'
+  | 'entry_updated'
+  | 'entry_implemented'
+  | 'decision_recorded'
+  | 'session_prepared'
+  | 'entries_reviewed'
+  | 'entry_converted_to_task'
+  | 'entry_archived'
+
+export interface ProjectHistoryEvent {
+  id: string
+  projectId: string
+  type: ProjectHistoryEventType
+  summary: string
+  entryId?: string | null
+  sessionId?: string | null
+  taskId?: string | null
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string | null
+}
+
+export interface ProjectEvidenceBackupBlob {
+  id: string
+  entryId: string
+  projectId: string
+  fileName: string
+  mimeType: string
+  sizeBytes: number
+  width?: number
+  height?: number
+  /** Data URL (ej. data:image/jpeg;base64,...) solo dentro de archivos JSON exportados, nunca en localStorage */
+  dataUrl: string
+  createdAt: string
+}
+
+// ============================================================================
 // Módulo Hábitos (definiciones + registros diarios separados)
 // ============================================================================
 
@@ -303,6 +450,32 @@ export type FinancePeriod = 'this_month' | 'last_30_days' | 'this_year' | 'all'
 
 export type FinanceSyncStatus = 'pending' | 'synced' | 'error'
 
+export type FinanceGmfStatus = 'unconfigured' | 'active' | 'exempt' | 'disabled'
+
+export interface FinanceGmfConfig {
+  status: FinanceGmfStatus
+  /** Tasa decimal configurable (referencia inicial: 0.004 = 4 × 1.000) */
+  rate: number
+  /** Aplicar GMF en transferencias salientes entre cuentas propias (desactivado inicialmente) */
+  applyToTransfers: boolean
+  /** Aplicar GMF en liquidaciones de diezmos salientes (desactivado inicialmente) */
+  applyToTitheSettlements: boolean
+  /** Aplicar GMF en pagos de tarjeta de crédito salientes (desactivado inicialmente) */
+  applyToCreditPayments: boolean
+}
+
+export interface FinanceGmfPreview {
+  accountId: string
+  accountName: string
+  operationType: 'expense' | 'transfer' | 'tithe_settlement' | 'credit_payment'
+  gmfStatus: FinanceGmfStatus
+  applies: boolean
+  rate: number
+  baseAmount: number
+  gmfAmount: number
+  totalDebited: number
+}
+
 export interface FinanceAccount {
   id: string
   name: string
@@ -323,6 +496,8 @@ export interface FinanceAccount {
   allowNegative?: boolean
   /** Permite sobregiro explícitamente en tarjetas de crédito */
   allowOverdraft?: boolean
+  /** Configuración explícita de GMF (4 × 1.000) por cuenta líquida */
+  gmfConfig?: FinanceGmfConfig
   /** Estado de sincronización preparado para futura integración con Supabase */
   syncStatus?: FinanceSyncStatus
   lastSyncedAt?: string | null
@@ -340,6 +515,7 @@ export interface FinanceAccountInput {
   currency?: string
   allowNegative?: boolean
   allowOverdraft?: boolean
+  gmfConfig?: Partial<FinanceGmfConfig>
 }
 
 export interface FinanceAccountSnapshot extends FinanceAccount {
@@ -349,6 +525,12 @@ export interface FinanceAccountSnapshot extends FinanceAccount {
   creditUtilizationPercent: number
   /** Obligación de diezmo pendiente (solo cuenta especial Diezmo) */
   pendingTithe: number
+}
+
+export interface TitheSettlementAllocation {
+  obligationId: string
+  amount: number
+  mode: 'directed' | 'fifo'
 }
 
 export interface FinanceMovementItem {
@@ -371,6 +553,8 @@ export interface FinanceMovementItem {
   subjectToTithe?: boolean
   /** ID de la obligación de diezmo generada o liquidada, si aplica */
   titheObligationId?: string | null
+  /** Asignaciones inmutables por obligación persistidas al confirmar una liquidación de diezmo */
+  titheAllocations?: TitheSettlementAllocation[]
   /** ID del movimiento relacionado (ej. movimiento original que se revierte) */
   relatedMovementId?: string | null
   /** Tipo original del movimiento revertido cuando type === 'reversal' */
@@ -381,6 +565,12 @@ export interface FinanceMovementItem {
   transferGroupId?: string | null
   /** Marca explícita de registros legados sin cuenta asignada */
   isLegacyUnassigned?: boolean
+  /** Valor del GMF (4 × 1.000) calculado y debitado de la cuenta origen (congelado al confirmar) */
+  gmfAmount?: number
+  /** Tasa GMF aplicada al momento de confirmar el movimiento */
+  gmfRateApplied?: number
+  /** Estado de configuración GMF de la cuenta origen al momento de confirmar */
+  gmfStatusAtTime?: FinanceGmfStatus
   /** Clave idempotente de operación para evitar duplicados al reintentar o pulsar varias veces */
   idempotencyKey?: string | null
   /** Estado de sincronización preparado para futura integración con Supabase */
@@ -409,24 +599,52 @@ export interface FinanceEntryInput {
   subjectToTithe?: boolean
 }
 
+export type TitheObligationOrigin = 'income' | 'opening_balance'
+
 export interface TitheObligationItem {
   id: string
-  /** Movimiento de ingreso que originó esta obligación (clave única anti-duplicado) */
-  sourceMovementId: string
+  /** 'income' (generado por un ingreso en AGENTX) | 'opening_balance' (pendiente anterior a AGENTX) */
+  origin?: TitheObligationOrigin
+  /** Movimiento de ingreso que originó esta obligación (null cuando origin === 'opening_balance') */
+  sourceMovementId: string | null
   accountId: string | null
   grossIncomeAmount: number
-  /** Exactamente el 10% del ingreso bruto */
+  /** Monto original de la obligación de diezmo (10% del ingreso o saldo inicial reconocido) */
   titheAmount: number
-  /** Exactamente el 90% restante disponible para planificación */
+  /** Exactamente el 90% restante disponible para planificación (0 en obligaciones iniciales) */
   netIncomeAmount: number
+  /** Fecha o período desde el que se reconoce la obligación (YYYY-MM-DD) */
   date: string
+  /** Etiqueta opcional de período (ej. "2025", "Ene–Nov 2026") para obligaciones anteriores */
+  periodLabel?: string
   description: string
+  notes?: string
+  idempotencyKey?: string | null
   status: 'active' | 'reversed'
   syncStatus?: FinanceSyncStatus
   lastSyncedAt?: string | null
   createdAt: string
   updatedAt: string
   deletedAt?: string | null
+}
+
+export interface TitheObligationAllocation {
+  settlementId: string
+  date: string
+  description: string
+  sourceAccountId: string | null
+  appliedAmount: number
+  directed: boolean
+}
+
+export interface TitheObligationProgress {
+  obligation: TitheObligationItem
+  origin: TitheObligationOrigin
+  originalAmount: number
+  settledAmount: number
+  pendingAmount: number
+  isPaidOff: boolean
+  allocations: TitheObligationAllocation[]
 }
 
 export type FinanceSyncEntityType = 'account' | 'movement' | 'tithe_obligation'
@@ -468,9 +686,19 @@ export interface TitheSummary {
   totalGenerated: number
   totalSettled: number
   pendingBalance: number
+  /** Desglose explícito: obligaciones iniciales anteriores a AGENTX vs generadas por ingresos */
+  openingOriginalTotal: number
+  openingSettledTotal: number
+  openingPendingTotal: number
+  incomeGeneratedTotal: number
+  incomeSettledTotal: number
+  incomePendingTotal: number
   activeObligationsCount: number
+  paidOffObligationsCount: number
+  pendingObligationsCount: number
   settlementsCount: number
   obligations: TitheObligationItem[]
+  obligationProgress: TitheObligationProgress[]
   settlements: FinanceMovementItem[]
 }
 

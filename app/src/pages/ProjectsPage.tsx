@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
+import { ProjectHistorySection } from '../components/projects/ProjectHistorySection'
+import { ProjectLogSection } from '../components/projects/ProjectLogSection'
 import { Card } from '../components/ui/Card'
 import { Modal } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
@@ -10,8 +12,15 @@ import {
   PROJECT_STATUS_LABELS,
 } from '../services/repositories/projectsRepository'
 import type {
+  ProjectDevSessionFormat,
+  ProjectDevSessionRecord,
+  ProjectDevSessionScope,
+  ProjectHistoryEvent,
   ProjectInput,
   ProjectItem,
+  ProjectLogAttachmentMeta,
+  ProjectLogEntry,
+  ProjectLogInput,
   ProjectStatus,
   TaskDisplayItem,
   TaskItem,
@@ -20,8 +29,13 @@ import type {
 import type { BogotaNow } from '../utils/dateTime'
 import { formatShortDueDate, formatTime12h } from '../utils/dateTime'
 
+type ProjectDetailTab = 'overview' | 'tasks' | 'bitacora' | 'history'
+
 interface ProjectsPageProps {
   projects: ProjectItem[]
+  projectLogs: ProjectLogEntry[]
+  projectDevSessions: ProjectDevSessionRecord[]
+  projectHistory: ProjectHistoryEvent[]
   tasks: TaskItem[]
   now: BogotaNow
   selectedProjectId: string | null
@@ -29,6 +43,31 @@ interface ProjectsPageProps {
   onAddProject: (input: ProjectInput) => ProjectItem
   onUpdateProject: (id: string, patch: Partial<ProjectInput>) => ProjectItem | null
   onDeleteProject: (id: string) => void
+  onAddProjectLog: (input: ProjectLogInput) => ProjectLogEntry
+  onUpdateProjectLog: (
+    id: string,
+    patch: Partial<Omit<ProjectLogInput, 'projectId'>>,
+  ) => ProjectLogEntry | null
+  onDeleteProjectLog: (id: string) => void
+  onAddProjectLogAttachment: (
+    entryId: string,
+    attachment: ProjectLogAttachmentMeta,
+  ) => ProjectLogEntry | null
+  onRemoveProjectLogAttachment: (
+    entryId: string,
+    attachmentId: string,
+  ) => ProjectLogEntry | null
+  onConvertLogToTask: (entry: ProjectLogEntry) => TaskItem
+  onRecordDevSession: (params: {
+    projectId: string
+    title: string
+    format: ProjectDevSessionFormat
+    scope: ProjectDevSessionScope
+    objective?: string
+    includedEntryIds: string[]
+    markAsReviewed?: boolean
+  }) => ProjectDevSessionRecord
+  onMarkLogsReviewed: (projectId: string, entryIds: string[]) => void
   onCreateTaskForProject: (projectId: string) => void
   onOpenTaskDetail: (task: TaskDisplayItem) => void
   onToggleTask: (task: TaskDisplayItem) => void
@@ -208,6 +247,9 @@ function ProjectFormContent({
 
 export function ProjectsPage({
   projects,
+  projectLogs,
+  projectDevSessions,
+  projectHistory,
   tasks,
   now,
   selectedProjectId,
@@ -215,6 +257,14 @@ export function ProjectsPage({
   onAddProject,
   onUpdateProject,
   onDeleteProject,
+  onAddProjectLog,
+  onUpdateProjectLog,
+  onDeleteProjectLog,
+  onAddProjectLogAttachment,
+  onRemoveProjectLogAttachment,
+  onConvertLogToTask,
+  onRecordDevSession,
+  onMarkLogsReviewed,
   onCreateTaskForProject,
   onOpenTaskDetail,
   onToggleTask,
@@ -222,6 +272,8 @@ export function ProjectsPage({
 }: ProjectsPageProps) {
   const meta = PAGE_META.projects
   const [statusFilter, setStatusFilter] = useState<'all' | ProjectStatus>('all')
+  const [detailTab, setDetailTab] = useState<ProjectDetailTab>('overview')
+  const [openNextSessionToken, setOpenNextSessionToken] = useState(0)
   const [modalState, setModalState] = useState<{
     isOpen: boolean
     editing: ProjectItem | null
@@ -279,6 +331,15 @@ export function ProjectsPage({
     const completedDirect = directTasks.filter((t) => t.completed)
     const priorityPending = pendingDirect.filter((t) => t.priority === 'alta')
     const directNextAction = pendingDirect.find((t) => t.isNextAction) ?? null
+    const activeProjectLogs = projectLogs.filter(
+      (e) => !e.deletedAt && !e.archivedAt && e.projectId === selectedProject.id,
+    )
+    const pendingProjectLogsCount = activeProjectLogs.filter(
+      (e) => e.status === 'pending' || e.status === 'in_progress' || e.status === 'in_review',
+    ).length
+    const projectHistoryCount = projectHistory.filter(
+      (h) => !h.deletedAt && h.projectId === selectedProject.id,
+    ).length
 
     return (
       <section className="mod-screen" aria-label={`Proyecto ${selectedProject.name}`}>
@@ -288,6 +349,7 @@ export function ProjectsPage({
             className="secondary task-back-btn"
             onClick={() => {
               setConfirmDeleteId(null)
+              setDetailTab('overview')
               onSelectProject(parentProject ? parentProject.id : null)
             }}
           >
@@ -347,12 +409,12 @@ export function ProjectsPage({
 
             <div className="mod-kpi-row">
               <div className="mod-kpi-box">
-                <span className="mod-kpi-label">Pendientes</span>
+                <span className="mod-kpi-label">Tareas</span>
                 <strong>{metrics.pendingTasks}</strong>
               </div>
               <div className="mod-kpi-box">
-                <span className="mod-kpi-label">Prioritarias</span>
-                <strong>{metrics.priorityPendingTasks}</strong>
+                <span className="mod-kpi-label">Bitácora</span>
+                <strong>{pendingProjectLogsCount}</strong>
               </div>
               <div className="mod-kpi-box">
                 <span className="mod-kpi-label">Avance</span>
@@ -366,137 +428,344 @@ export function ProjectsPage({
           </div>
         </div>
 
-        {/* 2. Subproyectos (para contenedores como AGENTX Business) */}
-        {childProjects.length > 0 && (
-          <Card
-            title="Proyectos de clientes"
-            badge={`${childProjects.length}`}
-            headerAction={
-              <button
-                type="button"
-                className="secondary today-add-event-btn"
-                onClick={() =>
-                  setModalState({
-                    isOpen: true,
-                    editing: null,
-                    defaultParentId: selectedProject.id,
-                  })
-                }
-              >
-                ＋ Subproyecto
-              </button>
-            }
+        {/* Navegación interna del proyecto: Resumen, Tareas, Bitácora e Historial */}
+        <div className="tabs plog-detail-tabs" role="tablist" aria-label="Secciones del proyecto">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={detailTab === 'overview'}
+            className={detailTab === 'overview' ? 'active' : undefined}
+            onClick={() => setDetailTab('overview')}
           >
-            <div className="proj-children-grid">
-              {childProjects.map((child) => {
-                const cm = computeProjectMetrics(child.id, activeTasks)
-                return (
-                  <button
-                    key={child.id}
-                    type="button"
-                    className="proj-child-card"
-                    onClick={() => onSelectProject(child.id)}
-                  >
-                    <div className="proj-card-top">
-                      <span className="proj-card-name-row">
-                        <span
-                          className="calendar-select-dot"
-                          style={{ backgroundColor: child.color ?? '#7D987C' }}
-                          aria-hidden="true"
-                        />
-                        <strong>{child.name}</strong>
-                      </span>
-                      <span className={`proj-status-pill proj-status-pill--${child.status}`}>
-                        {PROJECT_STATUS_LABELS[child.status]}
-                      </span>
-                    </div>
+            Resumen
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={detailTab === 'tasks'}
+            className={detailTab === 'tasks' ? 'active' : undefined}
+            onClick={() => setDetailTab('tasks')}
+          >
+            Tareas ({pendingDirect.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={detailTab === 'bitacora'}
+            className={detailTab === 'bitacora' ? 'active' : undefined}
+            onClick={() => setDetailTab('bitacora')}
+          >
+            Bitácora ({activeProjectLogs.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={detailTab === 'history'}
+            className={detailTab === 'history' ? 'active' : undefined}
+            onClick={() => setDetailTab('history')}
+          >
+            Historial ({projectHistoryCount})
+          </button>
+        </div>
 
-                    <div className="proj-next-line">
-                      <span className="proj-next-label">Siguiente acción:</span>
-                      <span>{cm.nextAction ? cm.nextAction.title : 'Sin definir'}</span>
-                    </div>
-
-                    <div className="proj-card-stats">
-                      <span>{cm.pendingTasks} pendientes</span>
-                      <span>{cm.progressPercent}%</span>
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-          </Card>
+        {detailTab === 'bitacora' && (
+          <ProjectLogSection
+            project={selectedProject}
+            entries={projectLogs}
+            tasks={activeTasks}
+            sessions={projectDevSessions}
+            history={projectHistory}
+            openNextSessionToken={openNextSessionToken}
+            onAddEntry={onAddProjectLog}
+            onUpdateEntry={onUpdateProjectLog}
+            onDeleteEntry={onDeleteProjectLog}
+            onAddAttachment={onAddProjectLogAttachment}
+            onRemoveAttachment={onRemoveProjectLogAttachment}
+            onConvertEntryToTask={onConvertLogToTask}
+            onOpenTaskDetail={onOpenTaskDetail}
+            onRecordDevSession={onRecordDevSession}
+            onNotify={showFeedback}
+          />
         )}
 
-        {/* 3. Siguiente acción destacada */}
-        <Card title="Siguiente acción" badge={directNextAction ? 'Activa' : 'Por elegir'}>
-          {directNextAction ? (
-            <div className="proj-next-action-spotlight">
-              <button
-                type="button"
-                className={`check check--lg${directNextAction.completed ? ' done' : ''}`}
-                aria-label={`Completar siguiente acción: ${directNextAction.title}`}
-                onClick={() => {
-                  onToggleTask(directNextAction)
-                  showFeedback('Siguiente acción completada. Elige la próxima cuando estés listo.')
-                }}
-              >
-                {directNextAction.completed ? '✓' : ''}
-              </button>
+        {detailTab === 'history' && (
+          <ProjectHistorySection
+            projectId={selectedProject.id}
+            entries={projectLogs}
+            sessions={projectDevSessions}
+            history={projectHistory}
+            onMarkPendingReviewed={(ids) => {
+              onMarkLogsReviewed(selectedProject.id, ids)
+              showFeedback(
+                `${ids.length} ${ids.length === 1 ? 'registro marcado' : 'registros marcados'} como revisados.`,
+              )
+            }}
+          />
+        )}
 
-              <button
-                type="button"
-                className="task-text task-row-btn"
-                onClick={() => onOpenTaskDetail(directNextAction)}
-              >
-                <div className="task-title">{directNextAction.title}</div>
-                <div className="task-meta">
-                  {directNextAction.dueDate
-                    ? `${formatShortDueDate(directNextAction.dueDate, now.dateKey)}${directNextAction.dueTime ? ` · ${formatTime12h(directNextAction.dueTime)}` : ''}`
-                    : 'Sin fecha asignada'}
-                  {' · '}Prioridad {PRIORITY_LABEL[directNextAction.priority]}
-                </div>
-              </button>
-
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={() => onSetNextAction(selectedProject.id, null)}
-              >
-                Quitar
-              </button>
-            </div>
-          ) : pendingDirect.length > 0 ? (
-            <div className="proj-choose-next-box">
-              <p className="mod-helper-text">
-                Este proyecto no tiene una siguiente acción seleccionada. Elige cuál tarea pendiente
-                quieres destacar:
-              </p>
-              <div className="proj-choose-next-list">
-                {pendingDirect.map((task) => (
+        {detailTab === 'overview' && (
+          <>
+            {/* 2. Subproyectos (para contenedores como AGENTX Business) */}
+            {childProjects.length > 0 && (
+              <Card
+                title="Proyectos de clientes"
+                badge={`${childProjects.length}`}
+                headerAction={
                   <button
-                    key={task.id}
                     type="button"
-                    className="proj-choose-next-item"
+                    className="secondary today-add-event-btn"
+                    onClick={() =>
+                      setModalState({
+                        isOpen: true,
+                        editing: null,
+                        defaultParentId: selectedProject.id,
+                      })
+                    }
+                  >
+                    ＋ Subproyecto
+                  </button>
+                }
+              >
+                <div className="proj-children-grid">
+                  {childProjects.map((child) => {
+                    const cm = computeProjectMetrics(child.id, activeTasks)
+                    return (
+                      <button
+                        key={child.id}
+                        type="button"
+                        className="proj-child-card"
+                        onClick={() => {
+                          setDetailTab('overview')
+                          onSelectProject(child.id)
+                        }}
+                      >
+                        <div className="proj-card-top">
+                          <span className="proj-card-name-row">
+                            <span
+                              className="calendar-select-dot"
+                              style={{ backgroundColor: child.color ?? '#7D987C' }}
+                              aria-hidden="true"
+                            />
+                            <strong>{child.name}</strong>
+                          </span>
+                          <span className={`proj-status-pill proj-status-pill--${child.status}`}>
+                            {PROJECT_STATUS_LABELS[child.status]}
+                          </span>
+                        </div>
+
+                        <div className="proj-next-line">
+                          <span className="proj-next-label">Siguiente acción:</span>
+                          <span>{cm.nextAction ? cm.nextAction.title : 'Sin definir'}</span>
+                        </div>
+
+                        <div className="proj-card-stats">
+                          <span>{cm.pendingTasks} pendientes</span>
+                          <span>{cm.progressPercent}%</span>
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </Card>
+            )}
+
+            {/* 3. Siguiente acción destacada */}
+            <Card title="Siguiente acción" badge={directNextAction ? 'Activa' : 'Por elegir'}>
+              {directNextAction ? (
+                <div className="proj-next-action-spotlight">
+                  <button
+                    type="button"
+                    className={`check check--lg${directNextAction.completed ? ' done' : ''}`}
+                    aria-label={`Completar siguiente acción: ${directNextAction.title}`}
                     onClick={() => {
-                      onSetNextAction(selectedProject.id, task.id)
-                      showFeedback(`Siguiente acción actualizada: ${task.title}`)
+                      onToggleTask(directNextAction)
+                      showFeedback('Siguiente acción completada. Elige la próxima cuando estés listo.')
                     }}
                   >
-                    <span>★ {task.title}</span>
-                    <span className="tag">Elegir</span>
+                    {directNextAction.completed ? '✓' : ''}
                   </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="empty" style={{ padding: '22px 12px' }}>
-              <strong>Sin tareas pendientes en este proyecto</strong>
-              Crea una tarea para definir el siguiente paso concreto.
-            </div>
-          )}
-        </Card>
 
-        <div className="grid">
+                  <button
+                    type="button"
+                    className="task-text task-row-btn"
+                    onClick={() => onOpenTaskDetail(directNextAction)}
+                  >
+                    <div className="task-title">{directNextAction.title}</div>
+                    <div className="task-meta">
+                      {directNextAction.dueDate
+                        ? `${formatShortDueDate(directNextAction.dueDate, now.dateKey)}${directNextAction.dueTime ? ` · ${formatTime12h(directNextAction.dueTime)}` : ''}`
+                        : 'Sin fecha asignada'}
+                      {' · '}Prioridad {PRIORITY_LABEL[directNextAction.priority]}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => onSetNextAction(selectedProject.id, null)}
+                  >
+                    Quitar
+                  </button>
+                </div>
+              ) : pendingDirect.length > 0 ? (
+                <div className="proj-choose-next-box">
+                  <p className="mod-helper-text">
+                    Este proyecto no tiene una siguiente acción seleccionada. Elige cuál tarea pendiente
+                    quieres destacar:
+                  </p>
+                  <div className="proj-choose-next-list">
+                    {pendingDirect.map((task) => (
+                      <button
+                        key={task.id}
+                        type="button"
+                        className="proj-choose-next-item"
+                        onClick={() => {
+                          onSetNextAction(selectedProject.id, task.id)
+                          showFeedback(`Siguiente acción actualizada: ${task.title}`)
+                        }}
+                      >
+                        <span>★ {task.title}</span>
+                        <span className="tag">Elegir</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="empty" style={{ padding: '22px 12px' }}>
+                  <strong>Sin tareas pendientes en este proyecto</strong>
+                  Crea una tarea para definir el siguiente paso concreto.
+                </div>
+              )}
+            </Card>
+
+            {/* Acceso directo a Bitácora e IA desde Resumen */}
+            <Card title="Memoria de desarrollo (Bitácora)" badge={`${activeProjectLogs.length} reg.`}>
+              <div className="plog-ai-hero">
+                <div className="plog-ai-hero-text">
+                  <strong>{pendingProjectLogsCount} registros pendientes en Bitácora</strong>
+                  <p className="task-meta" style={{ margin: '4px 0 0' }}>
+                    Registra ideas, errores, mejoras, decisiones e investigaciones y prepara tu
+                    sesión para ChatGPT o Antigravity en un clic.
+                  </p>
+                </div>
+                <div className="backup-row-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setDetailTab('bitacora')}
+                  >
+                    Abrir Bitácora
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      setDetailTab('bitacora')
+                      setOpenNextSessionToken((n) => n + 1)
+                    }}
+                  >
+                    Preparar próxima sesión
+                  </button>
+                </div>
+              </div>
+            </Card>
+
+            <div className="grid">
+              <Card
+                title="Objetivo y notas"
+                headerAction={
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() =>
+                      setModalState({
+                        isOpen: true,
+                        editing: selectedProject,
+                        defaultParentId: selectedProject.parentProjectId ?? null,
+                      })
+                    }
+                  >
+                    Editar
+                  </button>
+                }
+              >
+                <div className="proj-notes-block">
+                  <span className="task-detail-label">Objetivo</span>
+                  <p className="proj-notes-text">
+                    {selectedProject.goal || 'Sin objetivo definido todavía.'}
+                  </p>
+                </div>
+
+                <div className="proj-notes-block">
+                  <span className="task-detail-label">Notas</span>
+                  <p className="proj-notes-text">
+                    {selectedProject.notes ||
+                      'Agrega notas, decisiones o enlaces clave al editar el proyecto.'}
+                  </p>
+                </div>
+              </Card>
+
+              <Card title="Gestión del proyecto">
+                <div className="proj-status-quick-row">
+                  {STATUS_OPTIONS.map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      className={`pill-btn${selectedProject.status === st ? ' active' : ''}`}
+                      onClick={() => {
+                        onUpdateProject(selectedProject.id, { status: st })
+                        showFeedback(`Estado cambiado a ${PROJECT_STATUS_LABELS[st]}.`)
+                      }}
+                    >
+                      {PROJECT_STATUS_LABELS[st]}
+                    </button>
+                  ))}
+                </div>
+
+                {confirmDeleteId === selectedProject.id ? (
+                  <div className="cal-delete-confirm" role="alert" style={{ marginTop: 14 }}>
+                    <p>
+                      ¿Eliminar «{selectedProject.name}»? Sus tareas permanecerán seguras en el
+                      módulo Tareas.
+                    </p>
+                    <div className="cal-manager-form-actions">
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-btn"
+                        onClick={() => {
+                          const targetId = selectedProject.id
+                          setConfirmDeleteId(null)
+                          onDeleteProject(targetId)
+                          onSelectProject(parentProject ? parentProject.id : null)
+                        }}
+                      >
+                        Sí, eliminar
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="ghost-btn ghost-btn--danger"
+                    style={{ marginTop: 14, paddingLeft: 0 }}
+                    onClick={() => setConfirmDeleteId(selectedProject.id)}
+                  >
+                    Eliminar proyecto
+                  </button>
+                )}
+              </Card>
+            </div>
+          </>
+        )}
+
+        {detailTab === 'tasks' && (
           <div className="stack">
             {/* 4. Tareas prioritarias pendientes */}
             {priorityPending.length > 0 && (
@@ -520,6 +789,7 @@ export function ProjectsPage({
                           ? formatShortDueDate(task.dueDate, now.dateKey)
                           : 'Sin fecha'}
                         {task.isNextAction ? ' · ★ Siguiente acción' : ''}
+                        {task.projectLogEntryId ? ' · Desde Bitácora' : ''}
                       </div>
                     </button>
                     <span className="priority priority--alta">Alta</span>
@@ -563,6 +833,7 @@ export function ProjectsPage({
                           ? `${formatShortDueDate(task.dueDate, now.dateKey)}${task.dueTime ? ` · ${formatTime12h(task.dueTime)}` : ''}`
                           : 'Sin fecha'}
                         {task.isNextAction ? ' · ★ Siguiente acción' : ''}
+                        {task.projectLogEntryId ? ' · Desde Bitácora' : ''}
                       </div>
                     </button>
 
@@ -623,6 +894,7 @@ export function ProjectsPage({
                       <div className="task-title done">{task.title}</div>
                       <div className="task-meta">
                         {task.dueDate ? formatShortDueDate(task.dueDate, now.dateKey) : 'Sin fecha'}
+                        {task.projectLogEntryId ? ' · Desde Bitácora' : ''}
                       </div>
                     </button>
                   </div>
@@ -630,101 +902,7 @@ export function ProjectsPage({
               </Card>
             )}
           </div>
-
-          <div className="stack">
-            {/* 7. Objetivo y notas del proyecto */}
-            <Card
-              title="Objetivo y notas"
-              headerAction={
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={() =>
-                    setModalState({
-                      isOpen: true,
-                      editing: selectedProject,
-                      defaultParentId: selectedProject.parentProjectId ?? null,
-                    })
-                  }
-                >
-                  Editar
-                </button>
-              }
-            >
-              <div className="proj-notes-block">
-                <span className="task-detail-label">Objetivo</span>
-                <p className="proj-notes-text">
-                  {selectedProject.goal || 'Sin objetivo definido todavía.'}
-                </p>
-              </div>
-
-              <div className="proj-notes-block">
-                <span className="task-detail-label">Notas</span>
-                <p className="proj-notes-text">
-                  {selectedProject.notes || 'Agrega notas, decisiones o enlaces clave al editar el proyecto.'}
-                </p>
-              </div>
-            </Card>
-
-            {/* Zona de acciones de proyecto */}
-            <Card title="Gestión del proyecto">
-              <div className="proj-status-quick-row">
-                {STATUS_OPTIONS.map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    className={`pill-btn${selectedProject.status === st ? ' active' : ''}`}
-                    onClick={() => {
-                      onUpdateProject(selectedProject.id, { status: st })
-                      showFeedback(`Estado cambiado a ${PROJECT_STATUS_LABELS[st]}.`)
-                    }}
-                  >
-                    {PROJECT_STATUS_LABELS[st]}
-                  </button>
-                ))}
-              </div>
-
-              {confirmDeleteId === selectedProject.id ? (
-                <div className="cal-delete-confirm" role="alert" style={{ marginTop: 14 }}>
-                  <p>
-                    ¿Eliminar «{selectedProject.name}»? Sus tareas permanecerán seguras en el módulo
-                    Tareas.
-                  </p>
-                  <div className="cal-manager-form-actions">
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => setConfirmDeleteId(null)}
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      className="danger-btn"
-                      onClick={() => {
-                        const targetId = selectedProject.id
-                        setConfirmDeleteId(null)
-                        onDeleteProject(targetId)
-                        onSelectProject(parentProject ? parentProject.id : null)
-                      }}
-                    >
-                      Sí, eliminar
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="ghost-btn ghost-btn--danger"
-                  style={{ marginTop: 14, paddingLeft: 0 }}
-                  onClick={() => setConfirmDeleteId(selectedProject.id)}
-                >
-                  Eliminar proyecto
-                </button>
-              )}
-            </Card>
-          </div>
-        </div>
+        )}
 
         <Modal
           isOpen={modalState.isOpen}

@@ -79,6 +79,9 @@ function isValidTask(value: unknown): value is TaskItem {
       value.projectId === null ||
       typeof value.projectId === 'string') &&
     (value.isNextAction === undefined || typeof value.isNextAction === 'boolean') &&
+    (value.projectLogEntryId === undefined ||
+      value.projectLogEntryId === null ||
+      typeof value.projectLogEntryId === 'string') &&
     (value.reminderMinutesBefore === undefined ||
       value.reminderMinutesBefore === null ||
       typeof value.reminderMinutesBefore === 'number')

@@ -359,19 +359,29 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
     }
   }, [])
 
-  // Sincronización automática al autenticar, recuperar internet o volver de segundo plano
+  // Sincronización automática coordinada al autenticar, recuperar internet o volver de segundo plano
+  // (usa scheduleFullSync para agrupar ráfagas de iOS PWA y esperar la renovación single-flight del token)
   useEffect(() => {
     if (!userId || !isOnline || !isSupabaseConfigured) return
-    void runFullSync()
+    scheduleFullSync()
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void runFullSync()
+        scheduleFullSync()
       }
     }
+    const handleResume = () => {
+      scheduleFullSync()
+    }
     document.addEventListener('visibilitychange', handleVisibility)
-    return () => document.removeEventListener('visibilitychange', handleVisibility)
-  }, [userId, isOnline, isSupabaseConfigured, runFullSync])
+    window.addEventListener('pageshow', handleResume)
+    window.addEventListener('focus', handleResume)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('pageshow', handleResume)
+      window.removeEventListener('focus', handleResume)
+    }
+  }, [userId, isOnline, isSupabaseConfigured, scheduleFullSync])
 
   const commitTaskMutations = useCallback(
     (
@@ -432,6 +442,7 @@ export function useAgendaData(options: UseAgendaDataOptions = {}) {
         occurrenceDate: null,
         projectId,
         isNextAction,
+        projectLogEntryId: input.projectLogEntryId ?? null,
         deletedAt: null,
         createdAt: nowIso,
         updatedAt: nowIso,

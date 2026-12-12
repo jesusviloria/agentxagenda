@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
-import { isSupabaseConfigured, supabase } from '../services/supabase'
+import { SESSION_REVOKED_MESSAGE } from '../services/sessionLifecycle'
+import {
+  ensureValidSupabaseSession,
+  isSupabaseConfigured,
+  sessionLifecycle,
+  supabase,
+} from '../services/supabase'
 
 export type AuthStatus =
   | 'idle'
@@ -90,6 +96,10 @@ export function useAuth() {
     loadPendingEmail() ? 'awaiting_verification' : 'idle',
   )
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null)
+
+  const hadAuthenticatedSessionRef = useRef(false)
+  const manualSignOutInProgressRef = useRef(false)
 
   const loadProfileUsername = useCallback(async (userId: string) => {
     if (!supabase) return
@@ -101,47 +111,55 @@ export function useAuth() {
         .maybeSingle()
       setUsername(typeof data?.username === 'string' ? data.username : null)
     } catch {
-      setUsername(null)
+      // No limpiar username existente si falló la consulta de perfil por red temporal
     }
   }, [])
 
   useEffect(() => {
-    if (!supabase) return
+    if (!supabase || !sessionLifecycle) return
     let mounted = true
 
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => {
+    // 1. Recuperación inicial controlada al abrir o reabrir la PWA
+    void ensureValidSupabaseSession('init')
+      .then((result) => {
         if (!mounted) return
-        setSession(data.session)
-        if (data.session) {
+        if (result.session) {
+          hadAuthenticatedSessionRef.current = true
+          setSession(result.session)
           setStatus('authenticated')
+          setSessionNotice(null)
           savePendingEmail('')
           setPendingEmail('')
-          void loadProfileUsername(data.session.user.id)
-        } else {
+          void loadProfileUsername(result.session.user.id)
+        } else if (result.status === 'revoked') {
+          hadAuthenticatedSessionRef.current = false
+          setSession(null)
+          setUsername(null)
+          setSessionNotice(result.message ?? SESSION_REVOKED_MESSAGE)
+          setStatus('idle')
+        } else if (result.status === 'no_session') {
+          setSession(null)
           setUsername(null)
           setStatus(loadPendingEmail() ? 'awaiting_verification' : 'idle')
         }
-      })
-      .catch(() => {
-        if (!mounted) return
-        setSession(null)
-        setUsername(null)
-        setStatus('idle')
+        // En `temporary_error` con session === null no se borra ningún dato ni se ejecuta signOut()
       })
       .finally(() => {
         if (mounted) setIsInitializing(false)
       })
 
+    // 2. Suscripción oficial a eventos de Supabase Auth diferenciando cierre manual vs expiración
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!mounted) return
-      setSession(nextSession)
+
       if (nextSession) {
+        hadAuthenticatedSessionRef.current = true
+        setSession(nextSession)
         setStatus('authenticated')
         setErrorMessage(null)
+        setSessionNotice(null)
         savePendingEmail('')
         setPendingEmail('')
         void loadProfileUsername(nextSession.user.id)
@@ -152,7 +170,30 @@ export function useAuth() {
           cleanUrl.searchParams.delete('code')
           window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}`)
         }
-      } else {
+        return
+      }
+
+      if (event === 'SIGNED_OUT') {
+        const wasManual = manualSignOutInProgressRef.current
+        const wasAuthenticated = hadAuthenticatedSessionRef.current
+        manualSignOutInProgressRef.current = false
+        hadAuthenticatedSessionRef.current = false
+
+        setSession(null)
+        setUsername(null)
+        if (!wasManual && wasAuthenticated) {
+          setSessionNotice(SESSION_REVOKED_MESSAGE)
+        }
+        setStatus((current) =>
+          current === 'awaiting_verification' || current === 'sending' || current === 'signing_in'
+            ? current
+            : 'idle',
+        )
+        return
+      }
+
+      if (event === 'INITIAL_SESSION') {
+        setSession(null)
         setUsername(null)
         setStatus((current) =>
           current === 'awaiting_verification' || current === 'sending' || current === 'signing_in'
@@ -162,8 +203,34 @@ export function useAuth() {
       }
     })
 
+    // 3. Recuperación controlada en ciclo de vida PWA (pageshow, focus, online, visibilitychange)
+    const detachLifecycle = sessionLifecycle.attachBrowserLifecycleListeners({
+      onSessionRecovered: (recoveredSession, result) => {
+        if (!mounted) return
+        hadAuthenticatedSessionRef.current = true
+        if (result.status === 'refreshed') {
+          setSession(recoveredSession)
+          setStatus('authenticated')
+          setSessionNotice(null)
+        } else {
+          setSession((prev) =>
+            prev?.access_token === recoveredSession.access_token ? prev : recoveredSession,
+          )
+        }
+      },
+      onSessionRevoked: (result) => {
+        if (!mounted) return
+        hadAuthenticatedSessionRef.current = false
+        setSession(null)
+        setUsername(null)
+        setSessionNotice(result.message ?? SESSION_REVOKED_MESSAGE)
+        setStatus('idle')
+      },
+    })
+
     return () => {
       mounted = false
+      detachLifecycle()
       subscription.unsubscribe()
     }
   }, [loadProfileUsername])
@@ -332,14 +399,18 @@ export function useAuth() {
   const signOut = useCallback(async () => {
     if (!supabase) return
     setErrorMessage(null)
+    setSessionNotice(null)
+    manualSignOutInProgressRef.current = true
     try {
       await supabase.auth.signOut()
+      hadAuthenticatedSessionRef.current = false
       setSession(null)
       setUsername(null)
       savePendingEmail('')
       setPendingEmail('')
       setStatus('idle')
     } catch {
+      manualSignOutInProgressRef.current = false
       setErrorMessage('No se pudo cerrar la sesión. Intenta nuevamente.')
     }
   }, [])
@@ -353,6 +424,7 @@ export function useAuth() {
     status,
     pendingEmail,
     errorMessage,
+    sessionNotice,
     signInWithPassword,
     sendEmailAccess,
     verifyOtpCode,

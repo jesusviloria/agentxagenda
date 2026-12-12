@@ -14,22 +14,35 @@ import {
   type RecordTitheSettlementInput,
   type RecordTransferInput,
 } from '../services/repositories/financeMovementsRepository'
+import {
+  type CreateOpeningTitheInput,
+  type UpdateOpeningTithePatch,
+} from '../services/repositories/titheRepository'
 import { habitsRepository } from '../services/repositories/habitsRepository'
 import { notesRepository } from '../services/repositories/notesRepository'
+import { projectLogRepository } from '../services/repositories/projectLogRepository'
 import { projectsRepository } from '../services/repositories/projectsRepository'
 import type {
   FinanceAccount,
   FinanceAccountInput,
   FinanceAccountSnapshot,
   FinanceDashboardOverview,
+  FinanceGmfConfig,
   FinanceMovementItem,
   HabitDefinition,
   HabitInput,
   HabitLogItem,
   NoteInput,
   NoteItem,
+  ProjectDevSessionFormat,
+  ProjectDevSessionRecord,
+  ProjectDevSessionScope,
+  ProjectHistoryEvent,
   ProjectInput,
   ProjectItem,
+  ProjectLogAttachmentMeta,
+  ProjectLogEntry,
+  ProjectLogInput,
   TitheSummary,
 } from '../types/agenda'
 
@@ -47,24 +60,41 @@ interface FinanceStateBundle {
  */
 export function useWorkspaceModules() {
   const [projects, setProjects] = useState<ProjectItem[]>(() => projectsRepository.listActive())
+  const [projectLogs, setProjectLogs] = useState<ProjectLogEntry[]>(() =>
+    projectLogRepository.listActiveEntries(),
+  )
+  const [projectDevSessions, setProjectDevSessions] = useState<ProjectDevSessionRecord[]>(() =>
+    projectLogRepository.listActiveSessions(),
+  )
+  const [projectHistory, setProjectHistory] = useState<ProjectHistoryEvent[]>(() =>
+    projectLogRepository.listAllHistory().filter((h) => !h.deletedAt),
+  )
   const [habits, setHabits] = useState<HabitDefinition[]>(() => habitsRepository.listActiveHabits())
   const [habitLogs, setHabitLogs] = useState<HabitLogItem[]>(() => habitsRepository.listLogs())
   const [notes, setNotes] = useState<NoteItem[]>(() => notesRepository.listActive())
-  const [financeState, setFinanceState] = useState<FinanceStateBundle>(() =>
-    financeMovementsRepository.getSnapshotBundle(),
-  )
+  const [financeState, setFinanceState] = useState<FinanceStateBundle>(() => {
+    financeMovementsRepository.regularizeHistoricalTitheAllocations()
+    return financeMovementsRepository.getSnapshotBundle()
+  })
 
   const refreshFinance = useCallback(() => {
     setFinanceState(financeMovementsRepository.getSnapshotBundle())
   }, [])
 
+  const refreshProjectBitacora = useCallback(() => {
+    setProjectLogs(projectLogRepository.listActiveEntries())
+    setProjectDevSessions(projectLogRepository.listActiveSessions())
+    setProjectHistory(projectLogRepository.listAllHistory().filter((h) => !h.deletedAt))
+  }, [])
+
   const reloadWorkspaceFromStorage = useCallback(() => {
     setProjects(projectsRepository.listActive())
+    refreshProjectBitacora()
     setHabits(habitsRepository.listActiveHabits())
     setHabitLogs(habitsRepository.listLogs())
     setNotes(notesRepository.listActive())
     setFinanceState(financeMovementsRepository.getSnapshotBundle())
-  }, [])
+  }, [refreshProjectBitacora])
 
   // Proyectos
   const addProject = useCallback((input: ProjectInput): ProjectItem => {
@@ -82,6 +112,85 @@ export function useWorkspaceModules() {
   const deleteProject = useCallback((id: string) => {
     setProjects(projectsRepository.softDelete(id))
   }, [])
+
+  // Bitácora Inteligente por proyecto
+  const addProjectLog = useCallback(
+    (input: ProjectLogInput): ProjectLogEntry => {
+      const created = projectLogRepository.createEntry(input)
+      refreshProjectBitacora()
+      return created
+    },
+    [refreshProjectBitacora],
+  )
+
+  const updateProjectLog = useCallback(
+    (id: string, patch: Partial<Omit<ProjectLogInput, 'projectId'>>): ProjectLogEntry | null => {
+      const updated = projectLogRepository.updateEntry(id, patch)
+      if (updated) refreshProjectBitacora()
+      return updated
+    },
+    [refreshProjectBitacora],
+  )
+
+  const deleteProjectLog = useCallback(
+    (id: string) => {
+      projectLogRepository.softDeleteEntry(id)
+      refreshProjectBitacora()
+    },
+    [refreshProjectBitacora],
+  )
+
+  const addProjectLogAttachment = useCallback(
+    (entryId: string, attachment: ProjectLogAttachmentMeta): ProjectLogEntry | null => {
+      const updated = projectLogRepository.addAttachment(entryId, attachment)
+      if (updated) refreshProjectBitacora()
+      return updated
+    },
+    [refreshProjectBitacora],
+  )
+
+  const removeProjectLogAttachment = useCallback(
+    (entryId: string, attachmentId: string): ProjectLogEntry | null => {
+      const updated = projectLogRepository.removeAttachment(entryId, attachmentId)
+      if (updated) refreshProjectBitacora()
+      return updated
+    },
+    [refreshProjectBitacora],
+  )
+
+  const linkTaskToProjectLog = useCallback(
+    (entryId: string, taskId: string, taskTitle: string): ProjectLogEntry | null => {
+      const updated = projectLogRepository.linkTask(entryId, taskId, taskTitle)
+      if (updated) refreshProjectBitacora()
+      return updated
+    },
+    [refreshProjectBitacora],
+  )
+
+  const recordProjectDevSession = useCallback(
+    (params: {
+      projectId: string
+      title: string
+      format: ProjectDevSessionFormat
+      scope: ProjectDevSessionScope
+      objective?: string
+      includedEntryIds: string[]
+      markAsReviewed?: boolean
+    }): ProjectDevSessionRecord => {
+      const created = projectLogRepository.recordDevSession(params)
+      refreshProjectBitacora()
+      return created
+    },
+    [refreshProjectBitacora],
+  )
+
+  const markProjectLogsReviewed = useCallback(
+    (projectId: string, entryIds: string[], sessionId?: string | null) => {
+      projectLogRepository.markEntriesReviewed(projectId, entryIds, sessionId)
+      refreshProjectBitacora()
+    },
+    [refreshProjectBitacora],
+  )
 
   // Hábitos y registros diarios
   const addHabit = useCallback((input: HabitInput): HabitDefinition => {
@@ -140,7 +249,7 @@ export function useWorkspaceModules() {
         Pick<
           FinanceAccount,
           'name' | 'institution' | 'creditLimit' | 'allowNegative' | 'allowOverdraft'
-        >
+        > & { gmfConfig?: Partial<FinanceGmfConfig> }
       >,
     ) => {
       const updated = financeAccountsRepository.update(id, patch)
@@ -253,8 +362,38 @@ export function useWorkspaceModules() {
     [refreshFinance],
   )
 
+  const createOpeningTitheObligation = useCallback(
+    (input: CreateOpeningTitheInput) => {
+      const result = financeMovementsRepository.createOpeningTitheObligation(input)
+      refreshFinance()
+      return result
+    },
+    [refreshFinance],
+  )
+
+  const updateOpeningTitheObligation = useCallback(
+    (id: string, patch: UpdateOpeningTithePatch) => {
+      const result = financeMovementsRepository.updateOpeningTitheObligation(id, patch)
+      refreshFinance()
+      return result
+    },
+    [refreshFinance],
+  )
+
+  const reverseOpeningTitheObligation = useCallback(
+    (id: string) => {
+      const result = financeMovementsRepository.reverseOpeningTitheObligation(id)
+      refreshFinance()
+      return result
+    },
+    [refreshFinance],
+  )
+
   return {
     projects,
+    projectLogs,
+    projectDevSessions,
+    projectHistory,
     habits,
     habitLogs,
     notes,
@@ -265,6 +404,14 @@ export function useWorkspaceModules() {
     addProject,
     updateProject,
     deleteProject,
+    addProjectLog,
+    updateProjectLog,
+    deleteProjectLog,
+    addProjectLogAttachment,
+    removeProjectLogAttachment,
+    linkTaskToProjectLog,
+    recordProjectDevSession,
+    markProjectLogsReviewed,
     addHabit,
     updateHabit,
     deleteHabit,
@@ -283,6 +430,9 @@ export function useWorkspaceModules() {
     recordCreditPurchase,
     recordCreditPayment,
     reverseFinanceMovement,
+    createOpeningTitheObligation,
+    updateOpeningTitheObligation,
+    reverseOpeningTitheObligation,
     reloadWorkspaceFromStorage,
   }
 }

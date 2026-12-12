@@ -2,6 +2,9 @@ import type {
   FinanceAccount,
   FinanceAccountInput,
   FinanceAccountType,
+  FinanceGmfConfig,
+  FinanceGmfPreview,
+  FinanceGmfStatus,
 } from '../../types/agenda'
 import { financeSyncQueue } from './financeSyncQueue'
 
@@ -9,6 +12,141 @@ const ACCOUNTS_STORAGE_KEY = 'agenda_agentx_finance_accounts_v1'
 const ACCOUNTS_SEEDED_KEY = 'agenda_agentx_finance_accounts_seeded_v1'
 const SCHEMA_VERSION_KEY = 'agenda_agentx_finance_accounts_schema_version'
 const CURRENT_SCHEMA_VERSION = '1'
+
+export const DEFAULT_GMF_RATE = 0.004 // 4 × 1.000
+export const MAX_GMF_RATE = 0.1 // Tope de seguridad de validación (10%)
+
+export const DEFAULT_GMF_CONFIG: FinanceGmfConfig = {
+  status: 'unconfigured',
+  rate: DEFAULT_GMF_RATE,
+  applyToTransfers: false,
+  applyToTitheSettlements: false,
+  applyToCreditPayments: false,
+}
+
+export const FINANCE_GMF_STATUS_OPTIONS: FinanceGmfStatus[] = [
+  'unconfigured',
+  'active',
+  'exempt',
+  'disabled',
+]
+
+export const FINANCE_GMF_STATUS_LABELS: Record<FinanceGmfStatus, string> = {
+  unconfigured: 'Pendiente de definir',
+  active: 'GMF activo (Cuenta no exenta)',
+  exempt: 'Cuenta exenta de GMF',
+  disabled: 'GMF desactivado',
+}
+
+export const FINANCE_GMF_STATUS_SHORT_LABELS: Record<FinanceGmfStatus, string> = {
+  unconfigured: 'GMF pendiente',
+  active: 'GMF 4×1000',
+  exempt: 'Exenta GMF',
+  disabled: 'Sin GMF',
+}
+
+export function isValidGmfStatus(value: unknown): value is FinanceGmfStatus {
+  return (
+    value === 'unconfigured' ||
+    value === 'active' ||
+    value === 'exempt' ||
+    value === 'disabled'
+  )
+}
+
+export function isValidGmfConfig(value: unknown): value is Partial<FinanceGmfConfig> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  if (!isValidGmfStatus(rec.status)) return false
+  if (
+    rec.rate !== undefined &&
+    (typeof rec.rate !== 'number' || !Number.isFinite(rec.rate) || rec.rate < 0 || rec.rate > MAX_GMF_RATE)
+  ) {
+    return false
+  }
+  if (rec.applyToTransfers !== undefined && typeof rec.applyToTransfers !== 'boolean') return false
+  if (
+    rec.applyToTitheSettlements !== undefined &&
+    typeof rec.applyToTitheSettlements !== 'boolean'
+  ) {
+    return false
+  }
+  if (rec.applyToCreditPayments !== undefined && typeof rec.applyToCreditPayments !== 'boolean') {
+    return false
+  }
+  return true
+}
+
+/**
+ * Normaliza la configuración GMF de una cuenta líquida sin asumir nunca reglas tributarias
+ * no configuradas por el usuario (por defecto: 'unconfigured', tasa 0.004, opciones secundarias desactivadas).
+ */
+export function normalizeGmfConfig(raw?: Partial<FinanceGmfConfig> | null): FinanceGmfConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_GMF_CONFIG }
+  }
+  const status: FinanceGmfStatus = isValidGmfStatus(raw.status) ? raw.status : 'unconfigured'
+  const rawRate = typeof raw.rate === 'number' && Number.isFinite(raw.rate) ? raw.rate : DEFAULT_GMF_RATE
+  const rate = Math.min(MAX_GMF_RATE, Math.max(0, rawRate))
+  return {
+    status,
+    rate,
+    applyToTransfers: Boolean(raw.applyToTransfers),
+    applyToTitheSettlements: Boolean(raw.applyToTitheSettlements),
+    applyToCreditPayments: Boolean(raw.applyToCreditPayments),
+  }
+}
+
+export function formatGmfRateLabel(rate: number): string {
+  const perThousand = Math.round(rate * 1000 * 100) / 100
+  const percent = Math.round(rate * 100 * 1000) / 1000
+  return `${perThousand} × 1.000 (${String(percent).replace('.', ',')}%)`
+}
+
+/**
+ * Calcula de forma determinista el GMF para una operación saliente sobre una cuenta líquida,
+ * dependiendo estrictamente de la configuración explícita de la cuenta (sin supuestos legales).
+ */
+export function calculateGmfForOperation(
+  account: Pick<FinanceAccount, 'id' | 'name' | 'type' | 'gmfConfig'>,
+  operationType: 'expense' | 'transfer' | 'tithe_settlement' | 'credit_payment',
+  amount: number,
+): FinanceGmfPreview {
+  const baseAmount = Math.max(0, Math.round(Number(amount) || 0))
+  const cfg = normalizeGmfConfig(account.gmfConfig)
+
+  const eligibleAccount = isLiquidAccountType(account.type)
+  let appliesByOperation = false
+  if (eligibleAccount && cfg.status === 'active' && cfg.rate > 0 && baseAmount > 0) {
+    switch (operationType) {
+      case 'expense':
+        appliesByOperation = true
+        break
+      case 'transfer':
+        appliesByOperation = cfg.applyToTransfers
+        break
+      case 'tithe_settlement':
+        appliesByOperation = cfg.applyToTitheSettlements
+        break
+      case 'credit_payment':
+        appliesByOperation = cfg.applyToCreditPayments
+        break
+    }
+  }
+
+  const gmfAmount = appliesByOperation ? Math.round(baseAmount * cfg.rate) : 0
+  return {
+    accountId: account.id,
+    accountName: account.name,
+    operationType,
+    gmfStatus: cfg.status,
+    applies: appliesByOperation && gmfAmount > 0,
+    rate: cfg.rate,
+    baseAmount,
+    gmfAmount,
+    totalDebited: baseAmount + gmfAmount,
+  }
+}
 
 export const CASH_ACCOUNT_ID = 'fin_acc_cash'
 export const NEQUI_ACCOUNT_ID = 'fin_acc_nequi'
@@ -87,6 +225,7 @@ function isValidAccount(value: unknown): value is FinanceAccount {
     (value.institution === undefined || typeof value.institution === 'string') &&
     (value.allowNegative === undefined || typeof value.allowNegative === 'boolean') &&
     (value.allowOverdraft === undefined || typeof value.allowOverdraft === 'boolean') &&
+    (value.gmfConfig === undefined || isValidGmfConfig(value.gmfConfig)) &&
     (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
 }
@@ -170,6 +309,9 @@ function readAccountsRaw(): FinanceAccount[] {
       seen.add(item.id)
       result.push({
         ...item,
+        gmfConfig: isLiquidAccountType(item.type)
+          ? normalizeGmfConfig(item.gmfConfig)
+          : undefined,
         syncStatus: item.syncStatus ?? 'pending',
         lastSyncedAt: item.lastSyncedAt ?? null,
       })
@@ -289,6 +431,7 @@ export const financeAccountsRepository = {
       isActive: true,
       allowNegative: isCredit ? false : Boolean(input.allowNegative),
       allowOverdraft: isCredit ? Boolean(input.allowOverdraft) : false,
+      gmfConfig: isCredit ? undefined : normalizeGmfConfig(input.gmfConfig),
       syncStatus: 'pending',
       lastSyncedAt: null,
       createdAt: nowIso,
@@ -318,7 +461,7 @@ export const financeAccountsRepository = {
         | 'isActive'
         | 'allowNegative'
         | 'allowOverdraft'
-      >
+      > & { gmfConfig?: Partial<FinanceGmfConfig> }
     >,
   ): FinanceAccount | null {
     const all = ensureInitialFinanceAccounts()
@@ -341,6 +484,15 @@ export const financeAccountsRepository = {
         !isTithe && patch.openingBalance !== undefined
           ? Math.max(0, Math.round(Number(patch.openingBalance) || 0))
           : account.openingBalance
+      const nextGmfConfig =
+        !isCredit && !isTithe
+          ? patch.gmfConfig !== undefined
+            ? normalizeGmfConfig({
+                ...normalizeGmfConfig(account.gmfConfig),
+                ...patch.gmfConfig,
+              })
+            : normalizeGmfConfig(account.gmfConfig)
+          : undefined
 
       updated = {
         ...account,
@@ -360,6 +512,7 @@ export const financeAccountsRepository = {
           isCredit && patch.allowOverdraft !== undefined
             ? patch.allowOverdraft
             : account.allowOverdraft,
+        gmfConfig: nextGmfConfig,
         syncStatus: 'pending',
         updatedAt: nowIso,
       }

@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import {
+  calculateGmfForOperation,
+  FINANCE_GMF_STATUS_LABELS,
+  formatGmfRateLabel,
+} from '../../services/repositories/financeAccountsRepository'
+import {
   EXPENSE_CATEGORIES,
   formatCurrencyCOP,
   INCOME_CATEGORIES,
@@ -104,12 +109,19 @@ export function FinanceTransactionFlow({
   const selectedAccount = liquidAccounts.find((a) => a.id === accountId) ?? null
   const effectiveDescription = description.trim() || category
   const titheCalc = calculateTitheBreakdown(amount)
-  const expenseAfterBalance = selectedAccount ? selectedAccount.currentBalance - amount : 0
+  const expenseGmf =
+    !isIncome && selectedAccount
+      ? calculateGmfForOperation(selectedAccount, 'expense', amount)
+      : null
+  const expenseTotalDebited = expenseGmf ? expenseGmf.totalDebited : amount
+  const expenseAfterBalance = selectedAccount
+    ? selectedAccount.currentBalance - expenseTotalDebited
+    : 0
   const expenseBlockedByBalance =
     !isIncome &&
     selectedAccount !== null &&
     !selectedAccount.allowNegative &&
-    amount > selectedAccount.currentBalance
+    expenseTotalDebited > selectedAccount.currentBalance
 
   const appendDigits = useCallback((chunk: string) => {
     setError('')
@@ -604,8 +616,44 @@ export function FinanceTransactionFlow({
                   <div className="fin-preview-title">
                     {isIncome && subjectToTithe
                       ? 'Vista previa con diezmo (10% / 90%)'
-                      : 'Impacto en la cuenta'}
+                      : !isIncome && expenseGmf?.applies
+                        ? 'Vista previa con GMF (4 × 1.000)'
+                        : 'Impacto en la cuenta'}
                   </div>
+
+                  {!isIncome && expenseGmf && (
+                    <>
+                      <div className="fin-preview-row">
+                        <span>Configuración GMF ({selectedAccount.name})</span>
+                        <strong>{FINANCE_GMF_STATUS_LABELS[expenseGmf.gmfStatus]}</strong>
+                      </div>
+                      <div className="fin-preview-row">
+                        <span>Valor del movimiento</span>
+                        <strong>{formatCurrencyCOP(expenseGmf.baseAmount)}</strong>
+                      </div>
+                      {expenseGmf.applies ? (
+                        <>
+                          <div className="fin-preview-row">
+                            <span>GMF ({formatGmfRateLabel(expenseGmf.rate)})</span>
+                            <strong className="fin-val-expense">
+                              +{formatCurrencyCOP(expenseGmf.gmfAmount)}
+                            </strong>
+                          </div>
+                          <div className="fin-preview-row">
+                            <span>Total debitado</span>
+                            <strong className="fin-val-expense">
+                              {formatCurrencyCOP(expenseGmf.totalDebited)}
+                            </strong>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="fin-preview-row">
+                          <span>GMF aplicado</span>
+                          <strong>$0 (no aplica según configuración)</strong>
+                        </div>
+                      )}
+                    </>
+                  )}
 
                   {isIncome && subjectToTithe && (
                     <>

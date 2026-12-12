@@ -31,6 +31,7 @@ interface SettingsAuthProps {
   status: EmailAuthStatus
   pendingEmail: string
   errorMessage: string | null
+  sessionNotice?: string | null
   onSignInWithPassword: (identifier: string, password: string) => Promise<boolean>
   onSendEmailAccess: (email: string) => Promise<boolean>
   onVerifyOtpCode: (code: string) => Promise<boolean>
@@ -94,6 +95,7 @@ export function SettingsPage({
     if (auth.status === 'awaiting_verification' || auth.status === 'verifying') {
       return 'Esperando código'
     }
+    if (auth.sessionNotice) return 'Sesión expirada'
     return 'Sin sesión'
   }
 
@@ -309,6 +311,11 @@ export function SettingsPage({
             </form>
           ) : loginMethod === 'password' ? (
             <form onSubmit={(event) => void handlePasswordSubmit(event)}>
+              {auth.sessionNotice && (
+                <div className="notice-bar" role="status" style={{ marginBottom: 12 }}>
+                  <span>{auth.sessionNotice}</span>
+                </div>
+              )}
               <p className="settings-desc">
                 Inicia sesión con tu usuario o correo y tu contraseña para sincronizar tareas,
                 calendario, Inbox y notificaciones push entre tus dispositivos.
@@ -367,6 +374,11 @@ export function SettingsPage({
             </form>
           ) : (
             <form onSubmit={(event) => void handleEmailSubmit(event)}>
+              {auth.sessionNotice && (
+                <div className="notice-bar" role="status" style={{ marginBottom: 12 }}>
+                  <span>{auth.sessionNotice}</span>
+                </div>
+              )}
               <p className="settings-desc">
                 Acceso alternativo por correo electrónico (Magic Link / código OTP de 6 dígitos).
               </p>

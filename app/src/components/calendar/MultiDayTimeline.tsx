@@ -821,7 +821,12 @@ export function MultiDayTimeline({
           </div>
         )}
 
-        <div className="cal-multiday-body" ref={bodyRef} style={{ height: `${totalHeightPx}px` }}>
+        <div
+          className="cal-multiday-body"
+          data-cal-hour-grid="true"
+          ref={bodyRef}
+          style={{ height: `${totalHeightPx}px` }}
+        >
           <div className="cal-hours-col" aria-hidden="true">
             {hours.map((hour) => (
               <div

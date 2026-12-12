@@ -11,9 +11,12 @@ import type {
 } from '../../types/agenda'
 import { addDays } from '../../utils/dateTime'
 import {
+  calculateGmfForOperation,
   financeAccountsRepository,
   isCreditAccountType,
   isLiquidAccountType,
+  isValidGmfStatus,
+  MAX_GMF_RATE,
   TITHE_ACCOUNT_ID,
 } from './financeAccountsRepository'
 import {
@@ -23,12 +26,21 @@ import {
 import {
   calculateTitheBreakdown,
   computeTitheSummary,
+  isValidTitheAllocations,
+  normalizeTitheAllocations,
+  planHistoricalTitheRegularization,
+  planTitheSettlementAllocations,
+  resolveTitheObligationOrigin,
   titheRepository,
+  type CreateOpeningTitheInput,
+  type TitheRegularizationAmbiguity,
+  type UpdateOpeningTithePatch,
 } from './titheRepository'
 
 const FINANCE_STORAGE_KEY = 'agenda_agentx_finance_v1'
 const SCHEMA_VERSION_KEY = 'agenda_agentx_finance_schema_version'
 const CURRENT_SCHEMA_VERSION = '2'
+const TITHE_REGULARIZATION_RECOVERY_KEY = 'agenda_agentx_tithe_regularization_recovery_v1'
 
 export const INCOME_CATEGORIES = [
   'Honorarios / Clientes',
@@ -106,6 +118,15 @@ function isValidMovement(value: unknown): value is FinanceMovementItem {
     typeof value.createdAt === 'string' &&
     typeof value.updatedAt === 'string' &&
     (value.projectId === undefined || value.projectId === null || typeof value.projectId === 'string') &&
+    (value.gmfAmount === undefined ||
+      (typeof value.gmfAmount === 'number' && Number.isFinite(value.gmfAmount) && value.gmfAmount >= 0)) &&
+    (value.gmfRateApplied === undefined ||
+      (typeof value.gmfRateApplied === 'number' &&
+        Number.isFinite(value.gmfRateApplied) &&
+        value.gmfRateApplied >= 0 &&
+        value.gmfRateApplied <= MAX_GMF_RATE)) &&
+    (value.gmfStatusAtTime === undefined || isValidGmfStatus(value.gmfStatusAtTime)) &&
+    (value.titheAllocations === undefined || isValidTitheAllocations(value.titheAllocations)) &&
     (value.notes === undefined || typeof value.notes === 'string') &&
     (value.deletedAt === undefined || value.deletedAt === null || typeof value.deletedAt === 'string')
   )
@@ -124,6 +145,8 @@ function normalizeMovement(raw: FinanceMovementItem): FinanceMovementItem {
       ? raw.isLegacyUnassigned
       : (raw.type === 'income' || raw.type === 'expense') && !hasAnyAccount
 
+  const normalizedAllocations = normalizeTitheAllocations(raw.titheAllocations)
+
   return {
     ...raw,
     sourceAccountId: raw.sourceAccountId ?? null,
@@ -132,11 +155,21 @@ function normalizeMovement(raw: FinanceMovementItem): FinanceMovementItem {
     projectId: raw.projectId ?? null,
     subjectToTithe: Boolean(raw.subjectToTithe),
     titheObligationId: raw.titheObligationId ?? null,
+    ...(normalizedAllocations !== undefined ? { titheAllocations: normalizedAllocations } : {}),
     relatedMovementId: raw.relatedMovementId ?? null,
     reversesType: raw.reversesType ?? null,
     reversedByMovementId: raw.reversedByMovementId ?? null,
     transferGroupId: raw.transferGroupId ?? null,
     isLegacyUnassigned,
+    gmfAmount:
+      typeof raw.gmfAmount === 'number' && Number.isFinite(raw.gmfAmount) && raw.gmfAmount > 0
+        ? Math.round(raw.gmfAmount)
+        : 0,
+    gmfRateApplied:
+      typeof raw.gmfRateApplied === 'number' && Number.isFinite(raw.gmfRateApplied) && raw.gmfRateApplied > 0
+        ? raw.gmfRateApplied
+        : 0,
+    gmfStatusAtTime: raw.gmfStatusAtTime,
     idempotencyKey: raw.idempotencyKey ?? null,
     syncStatus: raw.syncStatus ?? 'pending',
     lastSyncedAt: raw.lastSyncedAt ?? null,
@@ -209,6 +242,10 @@ export function computeAccountSnapshots(
 
   for (const m of movements) {
     if (m.deletedAt) continue
+    const gmf =
+      typeof m.gmfAmount === 'number' && Number.isFinite(m.gmfAmount) && m.gmfAmount > 0
+        ? Math.round(m.gmfAmount)
+        : 0
 
     switch (m.type) {
       case 'opening_balance':
@@ -225,21 +262,21 @@ export function computeAccountSnapshots(
         addLiquid(m.destinationAccountId, m.amount)
         break
       case 'expense':
-        addLiquid(m.sourceAccountId, -m.amount)
+        addLiquid(m.sourceAccountId, -(m.amount + gmf))
         break
       case 'transfer':
-        addLiquid(m.sourceAccountId, -m.amount)
+        addLiquid(m.sourceAccountId, -(m.amount + gmf))
         addLiquid(m.destinationAccountId, m.amount)
         break
       case 'credit_purchase':
         addCreditUsed(m.cardAccountId, m.amount)
         break
       case 'credit_payment':
-        addLiquid(m.sourceAccountId, -m.amount)
+        addLiquid(m.sourceAccountId, -(m.amount + gmf))
         addCreditUsed(m.cardAccountId, -m.amount)
         break
       case 'tithe_settlement':
-        addLiquid(m.sourceAccountId, -m.amount)
+        addLiquid(m.sourceAccountId, -(m.amount + gmf))
         break
       case 'reversal':
         switch (m.reversesType) {
@@ -257,21 +294,21 @@ export function computeAccountSnapshots(
             addLiquid(m.sourceAccountId, -m.amount)
             break
           case 'expense':
-            addLiquid(m.destinationAccountId, m.amount)
+            addLiquid(m.destinationAccountId, m.amount + gmf)
             break
           case 'transfer':
             addLiquid(m.sourceAccountId, -m.amount)
-            addLiquid(m.destinationAccountId, m.amount)
+            addLiquid(m.destinationAccountId, m.amount + gmf)
             break
           case 'credit_purchase':
             addCreditUsed(m.cardAccountId, -m.amount)
             break
           case 'credit_payment':
-            addLiquid(m.destinationAccountId, m.amount)
+            addLiquid(m.destinationAccountId, m.amount + gmf)
             addCreditUsed(m.cardAccountId, m.amount)
             break
           case 'tithe_settlement':
-            addLiquid(m.destinationAccountId, m.amount)
+            addLiquid(m.destinationAccountId, m.amount + gmf)
             break
           default:
             break
@@ -441,6 +478,7 @@ export interface CategoryBreakdownItem {
 export interface FinanceReportSummary {
   totalIncome: number
   totalExpense: number
+  totalGmf: number
   balance: number
   titheGeneratedInPeriod: number
   netIncomeForPlanning: number
@@ -450,9 +488,10 @@ export interface FinanceReportSummary {
 }
 
 /**
- * Reporte de ingresos, gastos y balance del período filtrado:
+ * Reporte de ingresos, gastos, GMF y balance del período filtrado:
  * - Incluye ingresos confirmados (income)
  * - Incluye gastos ordinarios (expense) y compras con tarjeta (credit_purchase)
+ * - Contabiliza el GMF del período por separado sin duplicarlo dentro del gasto ordinario
  * - Excluye saldos iniciales (opening_balance), transferencias (transfer), pagos de tarjeta (credit_payment)
  *   y liquidaciones de diezmo (tithe_settlement) para evitar cualquier doble contabilización
  * - Excluye movimientos revertidos y asientos de reversión para reflejar resultados netos reales
@@ -460,6 +499,7 @@ export interface FinanceReportSummary {
 export function computeFinanceReport(movements: FinanceMovementItem[]): FinanceReportSummary {
   let totalIncome = 0
   let totalExpense = 0
+  let totalGmf = 0
   let titheGeneratedInPeriod = 0
   let incomeCount = 0
   let expenseCount = 0
@@ -467,6 +507,10 @@ export function computeFinanceReport(movements: FinanceMovementItem[]): FinanceR
 
   for (const m of movements) {
     if (m.deletedAt || m.reversedByMovementId || m.type === 'reversal') continue
+
+    if (typeof m.gmfAmount === 'number' && Number.isFinite(m.gmfAmount) && m.gmfAmount > 0) {
+      totalGmf += Math.round(m.gmfAmount)
+    }
 
     if (m.type === 'income') {
       totalIncome += m.amount
@@ -497,7 +541,8 @@ export function computeFinanceReport(movements: FinanceMovementItem[]): FinanceR
   return {
     totalIncome,
     totalExpense,
-    balance: totalIncome - totalExpense,
+    totalGmf,
+    balance: totalIncome - totalExpense - totalGmf,
     titheGeneratedInPeriod,
     netIncomeForPlanning: totalIncome - titheGeneratedInPeriod,
     incomeCount,
@@ -578,6 +623,8 @@ export interface RecordTitheSettlementInput {
   sourceAccountId: string
   amount: number
   date: string
+  /** Opcional: dirigir el abono a una obligación específica; si se omite aplica en orden FIFO */
+  titheObligationId?: string | null
   description?: string
   notes?: string
   idempotencyKey?: string
@@ -602,6 +649,27 @@ export interface RecordCreditPaymentInput {
   description?: string
   notes?: string
   idempotencyKey?: string
+}
+
+export interface TitheRegularizationRecoverySnapshot {
+  createdAt: string
+  rawMovementsJson: string
+  movementCount: number
+  targetSettlementIds: string[]
+  accountBalances: Record<string, number>
+}
+
+export interface TitheRegularizationResult {
+  status: 'noop' | 'regularized' | 'skipped_ambiguous' | 'aborted'
+  inspectedLegacyCount: number
+  alreadyFrozenCount: number
+  regularizedCount: number
+  skippedAmbiguousCount: number
+  regularizedIds: string[]
+  skippedAmbiguousIds: string[]
+  recoverySnapshotVerified: boolean
+  ambiguities: TitheRegularizationAmbiguity[]
+  abortReason?: string
 }
 
 export const financeMovementsRepository = {
@@ -946,9 +1014,12 @@ export const financeMovementsRepository = {
         'Para compras con tarjeta usa "Compra con tarjeta"; los gastos ordinarios salen de efectivo, banco, billetera o ahorros.',
       )
     }
-    if (!source.allowNegative && amount > source.currentBalance) {
+    const gmf = calculateGmfForOperation(source, 'expense', amount)
+    if (!source.allowNegative && gmf.totalDebited > source.currentBalance) {
       throw new Error(
-        `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
+        gmf.applies
+          ? `Saldo insuficiente en ${source.name} para cubrir ${formatCurrencyCOP(amount)} + GMF ${formatCurrencyCOP(gmf.gmfAmount)} = ${formatCurrencyCOP(gmf.totalDebited)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`
+          : `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
       )
     }
 
@@ -971,6 +1042,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: null,
       isLegacyUnassigned: false,
+      gmfAmount: gmf.gmfAmount,
+      gmfRateApplied: gmf.applies ? gmf.rate : 0,
+      gmfStatusAtTime: gmf.gmfStatus,
       idempotencyKey: input.idempotencyKey ?? null,
       syncStatus: 'pending',
       lastSyncedAt: null,
@@ -1024,9 +1098,12 @@ export const financeMovementsRepository = {
     if (!isLiquidAccountType(source.type) || !isLiquidAccountType(destination.type)) {
       throw new Error('Las transferencias ordinarias solo se permiten entre cuentas de dinero propio.')
     }
-    if (!source.allowNegative && amount > source.currentBalance) {
+    const gmf = calculateGmfForOperation(source, 'transfer', amount)
+    if (!source.allowNegative && gmf.totalDebited > source.currentBalance) {
       throw new Error(
-        `Saldo insuficiente en ${source.name} para transferir ${formatCurrencyCOP(amount)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
+        gmf.applies
+          ? `Saldo insuficiente en ${source.name} para transferir ${formatCurrencyCOP(amount)} + GMF ${formatCurrencyCOP(gmf.gmfAmount)} = ${formatCurrencyCOP(gmf.totalDebited)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`
+          : `Saldo insuficiente en ${source.name} para transferir ${formatCurrencyCOP(amount)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
       )
     }
 
@@ -1053,6 +1130,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId,
       isLegacyUnassigned: false,
+      gmfAmount: gmf.gmfAmount,
+      gmfRateApplied: gmf.applies ? gmf.rate : 0,
+      gmfStatusAtTime: gmf.gmfStatus,
       idempotencyKey: input.idempotencyKey ?? null,
       syncStatus: 'pending',
       lastSyncedAt: null,
@@ -1081,7 +1161,7 @@ export const financeMovementsRepository = {
    */
   recordTitheSettlement(input: RecordTitheSettlementInput): FinanceMovementItem {
     const amount = parsePositiveAmount(input.amount, 'importe a liquidar')
-    const { snapshots, movements, titheSummary } = getCurrentSnapshots()
+    const { snapshots, movements, obligations } = getCurrentSnapshots()
     if (input.idempotencyKey) {
       const existing = movements.find(
         (m) => !m.deletedAt && m.idempotencyKey === input.idempotencyKey,
@@ -1089,27 +1169,34 @@ export const financeMovementsRepository = {
       if (existing) return existing
     }
 
-    if (titheSummary.pendingBalance <= 0) {
-      throw new Error('No tienes obligaciones pendientes de diezmo por liquidar.')
-    }
-    if (amount > titheSummary.pendingBalance) {
-      throw new Error(
-        `No puedes liquidar más de lo pendiente (${formatCurrencyCOP(titheSummary.pendingBalance)}).`,
-      )
-    }
+    // Calcular y validar asignaciones exactas e inmutables ANTES de persistir
+    const planned = planTitheSettlementAllocations(
+      obligations,
+      movements,
+      amount,
+      input.titheObligationId,
+    )
+    const { allocations, targetObligationId, targetObligationDesc } = planned
 
     const source = requireActiveAccount(snapshots, input.sourceAccountId, 'cuenta de origen')
     if (!isLiquidAccountType(source.type)) {
       throw new Error('La liquidación de diezmo debe salir de una cuenta de dinero disponible.')
     }
-    if (!source.allowNegative && amount > source.currentBalance) {
+    const gmf = calculateGmfForOperation(source, 'tithe_settlement', amount)
+    if (!source.allowNegative && gmf.totalDebited > source.currentBalance) {
       throw new Error(
-        `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
+        gmf.applies
+          ? `Saldo insuficiente en ${source.name} para cubrir ${formatCurrencyCOP(amount)} + GMF ${formatCurrencyCOP(gmf.gmfAmount)} = ${formatCurrencyCOP(gmf.totalDebited)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`
+          : `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
       )
     }
 
     const nowIso = new Date().toISOString()
-    const cleanDesc = input.description?.trim() || `Liquidación de diezmo desde ${source.name}`
+    const cleanDesc =
+      input.description?.trim() ||
+      (targetObligationDesc
+        ? `Abono diezmo (${targetObligationDesc}) desde ${source.name}`
+        : `Liquidación de diezmo desde ${source.name}`)
 
     const created: FinanceMovementItem = {
       id: createMovementId('fin_tithe'),
@@ -1123,12 +1210,16 @@ export const financeMovementsRepository = {
       cardAccountId: null,
       projectId: null,
       subjectToTithe: false,
-      titheObligationId: null,
+      titheObligationId: targetObligationId,
+      titheAllocations: allocations,
       relatedMovementId: null,
       reversesType: null,
       reversedByMovementId: null,
       transferGroupId: createMovementId('tithe_grp'),
       isLegacyUnassigned: false,
+      gmfAmount: gmf.gmfAmount,
+      gmfRateApplied: gmf.applies ? gmf.rate : 0,
+      gmfStatusAtTime: gmf.gmfStatus,
       idempotencyKey: input.idempotencyKey ?? null,
       syncStatus: 'pending',
       lastSyncedAt: null,
@@ -1249,9 +1340,12 @@ export const financeMovementsRepository = {
         `El pago (${formatCurrencyCOP(amount)}) supera la deuda actual de ${card.name} (${formatCurrencyCOP(card.creditUsed)}).`,
       )
     }
-    if (!source.allowNegative && amount > source.currentBalance) {
+    const gmf = calculateGmfForOperation(source, 'credit_payment', amount)
+    if (!source.allowNegative && gmf.totalDebited > source.currentBalance) {
       throw new Error(
-        `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
+        gmf.applies
+          ? `Saldo insuficiente en ${source.name} para cubrir ${formatCurrencyCOP(amount)} + GMF ${formatCurrencyCOP(gmf.gmfAmount)} = ${formatCurrencyCOP(gmf.totalDebited)} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`
+          : `Saldo insuficiente en ${source.name} (disponible: ${formatCurrencyCOP(source.currentBalance)}).`,
       )
     }
 
@@ -1276,6 +1370,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: createMovementId('ccpay_grp'),
       isLegacyUnassigned: false,
+      gmfAmount: gmf.gmfAmount,
+      gmfRateApplied: gmf.applies ? gmf.rate : 0,
+      gmfStatusAtTime: gmf.gmfStatus,
       idempotencyKey: input.idempotencyKey ?? null,
       syncStatus: 'pending',
       lastSyncedAt: null,
@@ -1319,10 +1416,28 @@ export const financeMovementsRepository = {
       if (original.subjectToTithe) {
         const obl = titheRepository.getBySourceMovementId(original.id)
         if (obl && obl.status === 'active') {
+          const oblProgress = titheSummary.obligationProgress.find(
+            (p) => p.obligation.id === obl.id,
+          )
+          const hasActiveLinkedSettlement = movements.some(
+            (m) =>
+              !m.deletedAt &&
+              m.type === 'tithe_settlement' &&
+              !m.reversedByMovementId &&
+              (m.titheObligationId === obl.id ||
+                Boolean(
+                  m.titheAllocations?.some((a) => a.obligationId === obl.id && a.amount > 0),
+                )),
+          )
+          if ((oblProgress && oblProgress.settledAmount > 0) || hasActiveLinkedSettlement) {
+            throw new Error(
+              'Este ingreso generó una obligación de diezmo que ya tiene abonos activos. Revierte primero la liquidación de diezmo o los abonos relacionados antes de revertir el ingreso.',
+            )
+          }
           const remainingGenerated = titheSummary.totalGenerated - obl.titheAmount
           if (remainingGenerated < titheSummary.totalSettled) {
             throw new Error(
-              'Este ingreso generó diezmo que ya fue liquidado. Revierte primero la liquidación de diezmo antes de revertir el ingreso.',
+              'Este ingreso generó diezmo que ya fue liquidado. Revierte primero la liquidación de diezmo o los abonos relacionados antes de revertir el ingreso.',
             )
           }
         }
@@ -1408,6 +1523,9 @@ export const financeMovementsRepository = {
       reversedByMovementId: null,
       transferGroupId: original.transferGroupId ?? null,
       isLegacyUnassigned: original.isLegacyUnassigned ?? false,
+      gmfAmount: original.gmfAmount ?? 0,
+      gmfRateApplied: original.gmfRateApplied ?? 0,
+      gmfStatusAtTime: original.gmfStatusAtTime,
       idempotencyKey: null,
       syncStatus: 'pending',
       lastSyncedAt: null,
@@ -1457,6 +1575,394 @@ export const financeMovementsRepository = {
       payloadUpdatedAt: nowIso,
     })
     return reversal
+  },
+
+  /**
+   * Registra una obligación inicial de diezmos pendientes anteriores al uso de AGENTX Agenda.
+   * No crea ningún movimiento de ingreso ni modifica el saldo de ninguna cuenta.
+   */
+  createOpeningTitheObligation(input: CreateOpeningTitheInput): TitheObligationItem {
+    return titheRepository.createOpeningObligation(input)
+  },
+
+  /**
+   * Edita una obligación inicial de diezmos validando que no se altere su monto original
+   * si ya tiene abonos aplicados.
+   */
+  updateOpeningTitheObligation(
+    id: string,
+    patch: UpdateOpeningTithePatch,
+  ): TitheObligationItem {
+    const { titheSummary } = getCurrentSnapshots()
+    const progress = titheSummary.obligationProgress.find((p) => p.obligation.id === id)
+    if (!progress) {
+      throw new Error('No se encontró la obligación de diezmo seleccionada.')
+    }
+    return titheRepository.updateOpeningObligation(id, patch, progress.settledAmount)
+  },
+
+  /**
+   * Revierte explícitamente una obligación inicial anterior a AGENTX conservando auditoría,
+   * siempre que no tenga abonos activos que excedan el saldo restante de diezmo.
+   */
+  reverseOpeningTitheObligation(id: string): TitheObligationItem {
+    const { movements, titheSummary } = getCurrentSnapshots()
+    const progress = titheSummary.obligationProgress.find((p) => p.obligation.id === id)
+    if (!progress) {
+      throw new Error('No se encontró la obligación de diezmo seleccionada.')
+    }
+    if (resolveTitheObligationOrigin(progress.obligation) !== 'opening_balance') {
+      throw new Error(
+        'Las obligaciones generadas por un ingreso se revierten desde el movimiento de ingreso correspondiente.',
+      )
+    }
+    if (progress.obligation.status !== 'active') {
+      throw new Error('Esta obligación ya fue revertida anteriormente.')
+    }
+    const hasActiveLinkedSettlement = movements.some(
+      (m) =>
+        !m.deletedAt &&
+        m.type === 'tithe_settlement' &&
+        !m.reversedByMovementId &&
+        (m.titheObligationId === id ||
+          Boolean(m.titheAllocations?.some((a) => a.obligationId === id && a.amount > 0))),
+    )
+    if (progress.settledAmount > 0 || hasActiveLinkedSettlement) {
+      throw new Error(
+        'Esta obligación ya tiene abonos aplicados. Revierte primero sus abonos antes de revertir la obligación.',
+      )
+    }
+    const remainingGenerated = titheSummary.totalGenerated - progress.obligation.titheAmount
+    if (remainingGenerated < titheSummary.totalSettled) {
+      throw new Error(
+        'No se puede revertir esta obligación porque el total abonado superaría el diezmo generado restante.',
+      )
+    }
+    const updated = titheRepository.markReversedById(id)
+    if (!updated) {
+      throw new Error('No se pudo revertir la obligación seleccionada.')
+    }
+    return updated
+  },
+
+  /**
+   * Lee y valida el snapshot de recuperación creado antes de la última regularización
+   * histórica de asignaciones de diezmos (`titheAllocations`).
+   */
+  getTitheRegularizationRecoverySnapshot(): TitheRegularizationRecoverySnapshot | null {
+    try {
+      const raw = window.localStorage.getItem(TITHE_REGULARIZATION_RECOVERY_KEY)
+      if (!raw) return null
+      const parsed: unknown = JSON.parse(raw)
+      if (!isRecord(parsed)) return null
+      if (
+        typeof parsed.createdAt !== 'string' ||
+        typeof parsed.rawMovementsJson !== 'string' ||
+        typeof parsed.movementCount !== 'number' ||
+        !Array.isArray(parsed.targetSettlementIds)
+      ) {
+        return null
+      }
+      return {
+        createdAt: parsed.createdAt,
+        rawMovementsJson: parsed.rawMovementsJson,
+        movementCount: parsed.movementCount,
+        targetSettlementIds: parsed.targetSettlementIds.filter(
+          (id): id is string => typeof id === 'string',
+        ),
+        accountBalances: isRecord(parsed.accountBalances)
+          ? (parsed.accountBalances as Record<string, number>)
+          : {},
+      }
+    } catch {
+      return null
+    }
+  },
+
+  /**
+   * Restaura íntegramente el estado previo de movimientos guardado en el snapshot de recuperación
+   * y verifica mediante lectura posterior que la restauración coincidió exactamente.
+   */
+  restoreTitheRegularizationRecoverySnapshot(): {
+    ok: boolean
+    restoredMovementCount: number
+    error?: string
+  } {
+    const snapshot = this.getTitheRegularizationRecoverySnapshot()
+    if (!snapshot) {
+      return {
+        ok: false,
+        restoredMovementCount: 0,
+        error: 'No existe un snapshot de recuperación verificable para restaurar.',
+      }
+    }
+    let parsedMovements: unknown
+    try {
+      parsedMovements = JSON.parse(snapshot.rawMovementsJson)
+    } catch {
+      return {
+        ok: false,
+        restoredMovementCount: 0,
+        error: 'El snapshot de recuperación está corrupto y no se pudo analizar.',
+      }
+    }
+    if (!Array.isArray(parsedMovements) || parsedMovements.length !== snapshot.movementCount) {
+      return {
+        ok: false,
+        restoredMovementCount: 0,
+        error: 'El snapshot de recuperación no coincide con el conteo de movimientos esperado.',
+      }
+    }
+    try {
+      window.localStorage.setItem(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)
+      window.localStorage.setItem(FINANCE_STORAGE_KEY, snapshot.rawMovementsJson)
+      const verifyRaw = window.localStorage.getItem(FINANCE_STORAGE_KEY)
+      if (verifyRaw !== snapshot.rawMovementsJson) {
+        return {
+          ok: false,
+          restoredMovementCount: 0,
+          error: 'La verificación posterior a la restauración no coincidió con el snapshot.',
+        }
+      }
+      return {
+        ok: true,
+        restoredMovementCount: snapshot.movementCount,
+      }
+    } catch {
+      return {
+        ok: false,
+        restoredMovementCount: 0,
+        error: 'No se pudo escribir en localStorage al restaurar el snapshot de recuperación.',
+      }
+    }
+  },
+
+  /**
+   * Regularización histórica segura e idempotente de liquidaciones de diezmo antiguas
+   * que aún no poseen `titheAllocations`.
+   * - Nunca altera importes, fechas, cuentas, saldos, GMF ni movimientos revertidos.
+   * - Nunca modifica asignaciones ya congeladas.
+   * - Crea y verifica un snapshot de recuperación ANTES de escribir cambios.
+   * - Aborta sin modificar datos si cualquier invariante financiero diverge.
+   * - Documenta explícitamente cualquier ambigüedad histórica.
+   */
+  regularizeHistoricalTitheAllocations(): TitheRegularizationResult {
+    const accounts = financeAccountsRepository.listAll()
+    const movements = readMovementsRaw()
+    const obligations = titheRepository.listAll()
+    const plan = planHistoricalTitheRegularization(obligations, movements)
+
+    if (plan.inspectedLegacyIds.length === 0) {
+      return {
+        status: 'noop',
+        inspectedLegacyCount: 0,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: 0,
+        regularizedIds: [],
+        skippedAmbiguousIds: [],
+        recoverySnapshotVerified: false,
+        ambiguities: [],
+      }
+    }
+
+    if (plan.regularizedBySettlementId.size === 0) {
+      return {
+        status: 'skipped_ambiguous',
+        inspectedLegacyCount: plan.inspectedLegacyIds.length,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+        regularizedIds: [],
+        skippedAmbiguousIds: plan.skippedAmbiguousIds,
+        recoverySnapshotVerified: false,
+        ambiguities: plan.ambiguities,
+      }
+    }
+
+    const beforeSnapshots = computeAccountSnapshots(accounts, movements, obligations)
+    const beforeTitheSummary = computeTitheSummary(obligations, movements)
+    const activeOblIds = new Set(
+      obligations.filter((o) => !o.deletedAt && o.status === 'active').map((o) => o.id),
+    )
+
+    const nextMovements = movements.map((m) => {
+      const plannedAllocs = plan.regularizedBySettlementId.get(m.id)
+      if (!plannedAllocs) return m
+      // Doble resguardo: jamás tocar eliminados, revertidos o ya congelados
+      if (
+        m.deletedAt ||
+        m.reversedByMovementId ||
+        (Array.isArray(m.titheAllocations) && m.titheAllocations.length > 0)
+      ) {
+        return m
+      }
+      const sumAllocs = plannedAllocs.reduce((acc, a) => acc + a.amount, 0)
+      const allValidTargets = plannedAllocs.every(
+        (a) => a.amount > 0 && activeOblIds.has(a.obligationId),
+      )
+      if (sumAllocs !== m.amount || !allValidTargets) {
+        return m
+      }
+      return {
+        ...m,
+        titheAllocations: plannedAllocs,
+      }
+    })
+
+    // Verificar invariantes financieros ANTES de persistir ningún cambio
+    if (nextMovements.length !== movements.length) {
+      return {
+        status: 'aborted',
+        inspectedLegacyCount: plan.inspectedLegacyIds.length,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+        regularizedIds: [],
+        skippedAmbiguousIds: plan.skippedAmbiguousIds,
+        recoverySnapshotVerified: false,
+        ambiguities: plan.ambiguities,
+        abortReason: 'El conteo total de movimientos cambió durante la regularización.',
+      }
+    }
+
+    const afterSnapshots = computeAccountSnapshots(accounts, nextMovements, obligations)
+    const afterTitheSummary = computeTitheSummary(obligations, nextMovements)
+
+    const beforeBalances: Record<string, number> = {}
+    for (const acc of beforeSnapshots) {
+      beforeBalances[acc.id] = acc.currentBalance
+      const afterAcc = afterSnapshots.find((a) => a.id === acc.id)
+      if (
+        !afterAcc ||
+        afterAcc.currentBalance !== acc.currentBalance ||
+        afterAcc.creditUsed !== acc.creditUsed
+      ) {
+        return {
+          status: 'aborted',
+          inspectedLegacyCount: plan.inspectedLegacyIds.length,
+          alreadyFrozenCount: plan.alreadyFrozenIds.length,
+          regularizedCount: 0,
+          skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+          regularizedIds: [],
+          skippedAmbiguousIds: plan.skippedAmbiguousIds,
+          recoverySnapshotVerified: false,
+          ambiguities: plan.ambiguities,
+          abortReason: `Se detectó una alteración de saldo en la cuenta ${acc.name}; regularización abortada.`,
+        }
+      }
+    }
+
+    if (
+      afterTitheSummary.totalGenerated !== beforeTitheSummary.totalGenerated ||
+      afterTitheSummary.totalSettled !== beforeTitheSummary.totalSettled ||
+      afterTitheSummary.pendingBalance !== beforeTitheSummary.pendingBalance
+    ) {
+      return {
+        status: 'aborted',
+        inspectedLegacyCount: plan.inspectedLegacyIds.length,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+        regularizedIds: [],
+        skippedAmbiguousIds: plan.skippedAmbiguousIds,
+        recoverySnapshotVerified: false,
+        ambiguities: plan.ambiguities,
+        abortReason:
+          'Los totales de diezmos divergieron tras planificar la regularización; se abortó sin sobrescribir datos.',
+      }
+    }
+
+    const regularizedIds = Array.from(plan.regularizedBySettlementId.keys())
+
+    // Crear y VERIFICAR el snapshot de recuperación ANTES de escribir FINANCE_STORAGE_KEY
+    const rawBefore =
+      window.localStorage.getItem(FINANCE_STORAGE_KEY) ?? JSON.stringify(movements)
+    const recoveryPayload: TitheRegularizationRecoverySnapshot = {
+      createdAt: new Date().toISOString(),
+      rawMovementsJson: rawBefore,
+      movementCount: movements.length,
+      targetSettlementIds: regularizedIds,
+      accountBalances: beforeBalances,
+    }
+    try {
+      window.localStorage.setItem(
+        TITHE_REGULARIZATION_RECOVERY_KEY,
+        JSON.stringify(recoveryPayload),
+      )
+      const verified = this.getTitheRegularizationRecoverySnapshot()
+      if (
+        !verified ||
+        verified.rawMovementsJson !== rawBefore ||
+        verified.movementCount !== movements.length
+      ) {
+        return {
+          status: 'aborted',
+          inspectedLegacyCount: plan.inspectedLegacyIds.length,
+          alreadyFrozenCount: plan.alreadyFrozenIds.length,
+          regularizedCount: 0,
+          skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+          regularizedIds: [],
+          skippedAmbiguousIds: plan.skippedAmbiguousIds,
+          recoverySnapshotVerified: false,
+          ambiguities: plan.ambiguities,
+          abortReason:
+            'No se pudo verificar el snapshot de recuperación antes de escribir; regularización abortada sin modificar datos.',
+        }
+      }
+    } catch {
+      return {
+        status: 'aborted',
+        inspectedLegacyCount: plan.inspectedLegacyIds.length,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+        regularizedIds: [],
+        skippedAmbiguousIds: plan.skippedAmbiguousIds,
+        recoverySnapshotVerified: false,
+        ambiguities: plan.ambiguities,
+        abortReason:
+          'Error al guardar el snapshot de recuperación en localStorage; regularización abortada sin modificar datos.',
+      }
+    }
+
+    // Persistir movimientos regularizados y verificar lectura posterior
+    writeMovementsRaw(nextMovements)
+    const persistedAfter = readMovementsRaw()
+    const allPersistedOk = regularizedIds.every((id) => {
+      const m = persistedAfter.find((item) => item.id === id)
+      return Boolean(m && Array.isArray(m.titheAllocations) && m.titheAllocations.length > 0)
+    })
+
+    if (!allPersistedOk || persistedAfter.length !== movements.length) {
+      // Revertir automáticamente usando el snapshot de recuperación recién verificado
+      this.restoreTitheRegularizationRecoverySnapshot()
+      return {
+        status: 'aborted',
+        inspectedLegacyCount: plan.inspectedLegacyIds.length,
+        alreadyFrozenCount: plan.alreadyFrozenIds.length,
+        regularizedCount: 0,
+        skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+        regularizedIds: [],
+        skippedAmbiguousIds: plan.skippedAmbiguousIds,
+        recoverySnapshotVerified: true,
+        ambiguities: plan.ambiguities,
+        abortReason:
+          'La verificación posterior a la escritura falló; se restauró automáticamente el snapshot de recuperación.',
+      }
+    }
+
+    return {
+      status: 'regularized',
+      inspectedLegacyCount: plan.inspectedLegacyIds.length,
+      alreadyFrozenCount: plan.alreadyFrozenIds.length,
+      regularizedCount: regularizedIds.length,
+      skippedAmbiguousCount: plan.skippedAmbiguousIds.length,
+      regularizedIds,
+      skippedAmbiguousIds: plan.skippedAmbiguousIds,
+      recoverySnapshotVerified: true,
+      ambiguities: plan.ambiguities,
+    }
   },
 
   /**

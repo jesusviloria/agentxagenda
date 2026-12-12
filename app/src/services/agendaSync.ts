@@ -8,8 +8,9 @@ import type {
   TaskItem,
 } from '../types/agenda'
 import { buildBackupFile } from './backup'
+import type { SessionEnsureResult } from './sessionLifecycle'
 import { agendaStorage, SEEDED_EPOCH_ISO } from './storage'
-import { supabase } from './supabase'
+import { ensureValidSupabaseSession, supabase } from './supabase'
 import { syncTasksWithSupabase } from './taskSync'
 
 interface SyncableRecord {
@@ -329,6 +330,7 @@ export async function syncAllAgendaEntitiesWithSupabase(
   snapshot: LocalAgendaSnapshot,
   userId: string,
   getLiveSnapshot: () => LocalAgendaSnapshot = () => snapshot,
+  options?: { ensureSession?: () => Promise<SessionEnsureResult> },
 ): Promise<FullAgendaSyncResult> {
   if (!supabase) {
     const live = getLiveSnapshot()
@@ -339,6 +341,28 @@ export async function syncAllAgendaEntitiesWithSupabase(
         agendaStorage.loadTaskSyncQueue().length + agendaStorage.loadEntitySyncQueue().length,
       createdPreSyncBackup: false,
       errorMessage: 'Supabase no está configurado.',
+    }
+  }
+
+  // Coordinar con la renovación single-flight de sesión antes de lanzar peticiones protegidas.
+  // Si ya hay una renovación en curso (al volver del segundo plano), reutiliza ese proceso.
+  const ensureSessionFn =
+    options?.ensureSession ?? (() => ensureValidSupabaseSession('agenda_sync'))
+  const sessionCheck = await ensureSessionFn()
+  if (!sessionCheck.accessToken) {
+    const live = getLiveSnapshot()
+    const isRevokedOrMissing =
+      sessionCheck.status === 'revoked' || sessionCheck.status === 'no_session'
+    return {
+      ok: false,
+      ...live,
+      remainingPendingCount:
+        agendaStorage.loadTaskSyncQueue().length + agendaStorage.loadEntitySyncQueue().length,
+      createdPreSyncBackup: false,
+      errorMessage: isRevokedOrMissing
+        ? (sessionCheck.message ?? 'Tu sesión expiró. Inicia sesión nuevamente para sincronizar.')
+        : (sessionCheck.message ??
+          'Esperando reconexión para renovar la sesión. Tus cambios siguen guardados en local.'),
     }
   }
 
